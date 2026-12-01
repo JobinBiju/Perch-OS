@@ -1101,12 +1101,13 @@ struct BookScreen : Screen {
 } bookScreen;
 
 // ---- library screen: entry point of the Book app ----
+void shelfCheck();   // shelf.h
 struct LibraryScreen : Screen {
   static constexpr int LIST_Y = CONTENT_Y, ROW = 56, PITCH = 60, FOOT = 24;
   int scroll = 0, pressed = -1, opening = -1;   // opening: row whose author line reads "Opening..." while the file loads
   const char *name() override { return "Library"; }
   int maxScroll() { return max(0, nlib * PITCH - 4 - (H - LIST_Y - FOOT)); }
-  void enter() override { storageRetrySD(); libScan(); scroll = constrain(scroll, 0, maxScroll()); dirty = true; }   // progress may have changed
+  void enter() override { storageRetrySD(); libScan(); scroll = constrain(scroll, 0, maxScroll()); dirty = true; shelfCheck(); }   // progress may have changed; and see what the cloud shelf holds
   void render() override {
     frame.fillScreen(C.BG);
     if (!nlib) {

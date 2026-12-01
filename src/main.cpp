@@ -10,6 +10,7 @@
 #include "home.h"
 #include "spotify.h"
 #include "portal.h"
+#include "shelf.h"
 #include "driver/gpio.h"
 #include "driver/rtc_io.h"
 #include "esp_sleep.h"
@@ -437,7 +438,7 @@ void setup() {
   randomSeed(esp_random());
   applyTz();
   netBegin();
-  spBegin(); storageBegin(); bookBegin(); portalBegin(); syncBegin();
+  spBegin(); storageBegin(); bookBegin(); portalBegin(); syncBegin(); shelfBegin();
   navStack[0] = &homeScreen; navDepth = 1;
   homeScreen.render(); flushAll(); homeScreen.enter();
   neopixelWrite(PIN_LED, 0, 0, 0);
@@ -448,7 +449,7 @@ void setup() {
 void loop() {
   static uint32_t lastLog = 0; static int frames = 0;
   handleSerial();
-  netLoop(); batLoop(); spLoop(); portalLoop();
+  netLoop(); batLoop(); spLoop(); portalLoop(); shelfLoop();
   handleTouch(); sleepLoop(); usbReattachLoop(); face::focusLoop();
   Screen *s = current();
   if (ccOpen && !touching && millis() - ccDrawn > 5000) ccShow();   // keeps its clock and Wi-Fi state current
