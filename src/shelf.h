@@ -35,6 +35,14 @@ static void shelfHand(const String &name, uint32_t t, bool del) {
   sh.name = name; sh.t = t; sh.del = del; sh.ready = true;
   while (sh.ready) delay(20);
 }
+// The file a download is written to. A megabyte arriving over a fast link kept this task running for longer than the
+// 5 s task watchdog allows core 0's idle task to go unserved, and the board restarted; a tick's rest per block lets it run.
+struct ShelfOut : public Stream {
+  File &f; explicit ShelfOut(File &file) : f(file) {}
+  size_t write(uint8_t b) override { return f.write(b); }
+  size_t write(const uint8_t *b, size_t n) override { size_t w = f.write(b, n); vTaskDelay(1); return w; }
+  int available() override { return 0; } int read() override { return -1; } int peek() override { return -1; } void flush() override { f.flush(); }
+};
 void shelfTask(void *) {
   for (;;) {
     if (!sh.want || !syncOn() || !netConnected() || !bookFS) { delay(100); continue; }
@@ -56,7 +64,7 @@ void shelfTask(void *) {
       String part = String(BOOK_DIR) + "/" + f + ".part"; int n = -1; uint32_t t0 = millis();
       xSemaphoreTake(netMutex, portMAX_DELAY);
       { WiFiClientSecure c; HTTPClient h; code = shelfBegin(h, c, "/v1/shelf/" + f) ? h.GET() : -1;
-        if (code == 200) { File o = bookFS->open(part, FILE_WRITE); if (o) { n = h.writeToStream(&o); o.close(); } }
+        if (code == 200) { File o = bookFS->open(part, FILE_WRITE); if (o) { ShelfOut out(o); n = h.writeToStream(&out); o.close(); } }
         h.end(); }
       xSemaphoreGive(netMutex);
       Serial.printf("shelf: %s -> %d, %d of %lu bytes in %lu ms\n", f.c_str(), code, n, (unsigned long)size, (unsigned long)(millis() - t0));
