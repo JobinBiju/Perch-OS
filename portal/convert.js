@@ -4,6 +4,10 @@
 // coverLarge(zip, path) as the 480x720 grey one the e-paper Perch shows full-screen (browser only).
 // Text format: "\x02Title\nAuthor\n", chapters start with "\x01Title\n", one paragraph per line; \x03 toggles italic,
 // \x04 toggles bold; U+00AD marks a hyphenation point.
+// The book's pictures: convertEpub also returns pictures:[{at, path}], each with the byte offset in the text of the
+// paragraph it comes before (or of its chapter's end), and picturePack(zip, pictures, cover) packs them as name.img for
+// the e-paper Perch (browser only; the layout is above picturePack). The text holds no trace of them, so it is the same
+// bytes for every Perch and places, bookmarks and highlights mean the same on all of them.
 // Call setHyphenationPatterns(text of hyph-en-us.txt) first to get soft hyphens in English books.
 (function (root) {
   const REPL = {"‘": "'", "’": "'", "“": '"', "”": '"', "–": "-", "—": "-", "…": "...",
@@ -64,8 +68,9 @@
     if (!HYPH) return p;
     return p.replace(/[A-Za-z]{5,}/g, w => { const pts = hyphenPoints(w.toLowerCase()); let o = "", last = 0; for (const m of pts) { o += w.slice(last, m) + "\u00AD"; last = m; } return o + w.slice(last); });
   }
-  function paragraphs(doc) {
+  function paragraphs(doc, page) {   // the page's paragraphs in order; a picture is {img: its path in the zip}
     doc = doc.replace(/<(style|script|head)\b[\s\S]*?<\/\1>/gi, "");
+    doc = doc.replace(/<(?:img|image)\b[^>]*?\b(?:src|xlink:href|href)\s*=\s*"([^"]+)"[^>]*>/gi, (m, src) => "\n\x05" + src + "\n");
     doc = doc.replace(/<br\s*\/?>/gi, "\n");
     doc = doc.replace(/<\/?(em|i|cite)\b[^>]*>/gi, "\x03");                 // italic on/off
     doc = doc.replace(/<\/?(strong|b)\b[^>]*>/gi, "\x04");                  // bold on/off
@@ -74,6 +79,7 @@
     doc = doc.replace(/<[^>]+>/g, "");
     const out = [];
     for (let p of unescape(doc).split("\n")) {
+      if (p[0] === "\x05") { out.push({img: join(dirname(page || ""), p.slice(1).trim())}); continue; }
       p = clean(p).replace(/\s+/g, " ").trim(); if (!p.replace(/[\x03\x04]/g, "").trim()) continue;
       p = p.replace(/\x03\x03|\x04\x04/g, "");                                 // empty runs
       for (const t of ["\x03", "\x04"]) if ((p.split(t).length - 1) % 2) p = p.endsWith(t) ? p.slice(0, -1) : p + t;   // styles end with the paragraph
@@ -158,19 +164,89 @@
         if (nav) for (const m of nav[0].matchAll(/<a\b[^>]*href="([^"#]+)[^"]*"[^>]*>([\s\S]*?)<\/a>/g)) { const f = join(d, m[1]); if (!(f in toc)) toc[f] = clean(unescape(m[2].replace(/<[^>]+>/g, ""))).replace(/[\x03\x04]/g, "").replace(/\s+/g, " ").trim(); }
       }
     }
-    const chapters = [];   // [title, paragraphs[]]
+    const isText = p => typeof p === "string";
+    const chapters = [];   // [title, paragraphs and pictures[]]
     for (const f of spine) {
       const doc = await text(zip, f); if (doc === null) continue;
-      const paras = paragraphs(doc);
-      if (!(f in toc) && paras.length && ["contents", "table of contents"].includes(paras[0].replace(/[\x03\x04]/g, "").toLowerCase())) continue;   // skip the TOC page
+      const paras = paragraphs(doc, f), first = paras.find(isText) || "";
+      if (!(f in toc) && ["contents", "table of contents"].includes(first.replace(/[\x03\x04]/g, "").toLowerCase())) continue;   // skip the TOC page
       if (f in toc) chapters.push([clean(toc[f]), []]);
       if (!chapters.length) { if (!paras.length) continue; chapters.push([clean(title), []]); }
-      chapters[chapters.length - 1][1].push(...paras.map(hyph));
+      chapters[chapters.length - 1][1].push(...paras.map(p => isText(p) ? hyph(p) : p));
     }
-    const kept = chapters.filter(c => c[1].length);
-    let out = "\x02" + clean(title) + "\n" + clean(author) + "\n";
-    for (const [t, ps] of kept) { out += "\x01" + t + "\n"; for (const p of ps) out += p + "\n"; }
-    return {title: clean(title), author: clean(author), text: out, chapters: kept.map(c => ({title: c[0], bytes: c[1].reduce((a, p) => a + p.length, 0)})), cover};
+    // a chapter with no text is dropped; its pictures open the next one (or close the last)
+    const kept = []; let pending = [];
+    for (const [t, ps] of chapters) { if (!ps.some(isText)) { pending.push(...ps); continue; } kept.push([t, pending.concat(ps)]); pending = []; }
+    if (kept.length) kept[kept.length - 1][1].push(...pending);
+    const enc = new TextEncoder(), bytes = x => enc.encode(x).length, pictures = [];
+    let out = "\x02" + clean(title) + "\n" + clean(author) + "\n", at = bytes(out);
+    for (const c of kept) {
+      const head = "\x01" + c[0] + "\n"; out += head; at += bytes(head);
+      for (const p of c[1]) { if (isText(p)) { out += p + "\n"; at += bytes(p) + 1; } else pictures.push({at, path: p.img}); }
+      c[1] = c[1].filter(isText);
+    }
+    return {title: clean(title), author: clean(author), text: out, chapters: kept.map(c => ({title: c[0], bytes: c[1].reduce((a, p) => a + p.length, 0)})), cover, pictures};
+  }
+  // The pictures of a book as one pack, name.img beside name.txt, as tools/book_convert.py of the e-paper Perch makes it:
+  //   "PI", version 1, bits per pixel 2, count (uint16), 0 (uint16); then count entries of 16 bytes, in reading order:
+  //   anchor (uint32, the picture's `at`), width, height (uint16), offset and length of its pixels in the file (uint32).
+  //   Pixels: rows top to bottom, 4 pixels a byte, leftmost in the top two bits, 0 black to 3 white; each row
+  //   PackBits-compressed on its own (n < 128: n + 1 bytes follow as they are; n > 128: the next byte 257 - n times).
+  // Each picture is scaled down to fit the portrait page (never up) and dithered to the panel's four greys. The cover
+  // and anything under 32 px are left out. null when the book has none. `progress(done, total)` is called as it goes.
+  const PIC_W = 416, PIC_H = 672, PIC_MIN = 32;
+  function packbits(row, out) {
+    const n = row.length; let i = 0;
+    while (i < n) {
+      let j = i + 1; while (j < n && row[j] === row[i] && j - i < 128) j++;
+      if (j - i >= 3) { out.push(257 - (j - i), row[i]); i = j; continue; }
+      let k = i; while (k < n && k - i < 128 && !(k + 2 < n && row[k] === row[k + 1] && row[k] === row[k + 2])) k++;   // a literal run, up to the next three equal bytes
+      out.push(k - i - 1); for (let q = i; q < k; q++) out.push(row[q]); i = k;
+    }
+  }
+  async function pictureRows(zip, path) {   // {w, h, data} or null
+    const f = zip.file(path) || zip.file(decodeURIComponent(path)); if (!f) return null;
+    let img; try { img = await createImageBitmap(new Blob([await f.async("arraybuffer")])); } catch (e) { return null; }
+    if (img.width < PIC_MIN || img.height < PIC_MIN) return null;
+    const k = Math.min(1, PIC_W / img.width, PIC_H / img.height), w = Math.max(1, Math.floor(img.width * k + 0.5)), h = Math.max(1, Math.floor(img.height * k + 0.5));
+    while (img.width > 2 * w) {   // halve in steps, as the cover does
+      const c = document.createElement("canvas"); c.width = Math.ceil(img.width / 2); c.height = Math.ceil(img.height / 2);
+      const g = c.getContext("2d"); g.fillStyle = "#fff"; g.fillRect(0, 0, c.width, c.height); g.imageSmoothingQuality = "high"; g.drawImage(img, 0, 0, c.width, c.height); img = c;
+    }
+    const c = document.createElement("canvas"); c.width = w; c.height = h;
+    const g = c.getContext("2d", {willReadFrequently: true}); g.fillStyle = "#fff"; g.fillRect(0, 0, w, h); g.imageSmoothingQuality = "high"; g.drawImage(img, 0, 0, w, h);
+    const d = g.getImageData(0, 0, w, h).data, lum = new Float32Array(w * h);
+    for (let p = 0, i = 0; i < w * h; p += 4, i++) { const v = (d[p] * 77 + d[p + 1] * 150 + d[p + 2] * 29) >> 8; lum[i] = Math.max(0, Math.min(255, Math.floor((v - 16) * 255 / 216))); }   // scans: near-white to paper, near-black to ink
+    const stride = (w + 3) >> 2, row = new Uint8Array(stride), data = [];
+    for (let y = 0; y < h; y++) {   // Floyd-Steinberg to four greys
+      row.fill(0xFF);
+      for (let x = 0; x < w; x++) {
+        const i = y * w + x, old = lum[i], q = Math.max(0, Math.min(3, Math.round(old / 85))), e = old - q * 85;
+        if (x + 1 < w) lum[i + 1] += e * 7 / 16;
+        if (y + 1 < h) { if (x > 0) lum[i + w - 1] += e * 3 / 16; lum[i + w] += e * 5 / 16; if (x + 1 < w) lum[i + w + 1] += e / 16; }
+        const sh = (3 - (x & 3)) * 2; row[x >> 2] = (row[x >> 2] & ~(3 << sh)) | (q << sh);
+      }
+      packbits(row, data);
+    }
+    return {w, h, data};
+  }
+  async function picturePack(zip, pictures, cover, progress) {
+    const done = new Map(), entries = [], blobs = []; let size = 0, n = 0;
+    for (const pic of pictures || []) {
+      if (progress) progress(n++, pictures.length);
+      if (pic.path === cover) continue;   // the cover has its own files
+      if (!done.has(pic.path)) {
+        const r = await pictureRows(zip, pic.path);
+        if (r) { done.set(pic.path, {w: r.w, h: r.h, off: size, len: r.data.length}); blobs.push(r.data); size += r.data.length; } else done.set(pic.path, null);
+      }
+      const e = done.get(pic.path); if (e) entries.push({at: pic.at, ...e});
+    }
+    if (!entries.length) return null;
+    const base = 8 + 16 * entries.length, out = new Uint8Array(base + size), v = new DataView(out.buffer);
+    out[0] = 0x50; out[1] = 0x49; out[2] = 1; out[3] = 2; v.setUint16(4, entries.length, true);
+    entries.forEach((e, i) => { const o = 8 + 16 * i; v.setUint32(o, e.at, true); v.setUint16(o + 4, e.w, true); v.setUint16(o + 6, e.h, true); v.setUint32(o + 8, base + e.off, true); v.setUint32(o + 12, e.len, true); });
+    let o = base; for (const b of blobs) { out.set(b, o); o += b.length; }
+    return out;
   }
   // The e-paper Perch's full-screen cover, name.cvl beside name.txt: "PL", width and height (uint16 little-endian), then
   // width*height 8-bit grey. The LCD has no use for it, so the portal sends it to e-paper devices only.
@@ -183,6 +259,6 @@
     return out;
   }
   function slug(title) { const s = ascii(title).toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40); return (s || "book") + ".txt"; }
-  const api = {convertEpub, coverBytes, coverLarge, slug, ascii, clean, title: s => clean(s).replace(/[\x03\x04]/g, ""), paragraphs, setHyphenationPatterns, hyphenate};
+  const api = {convertEpub, coverBytes, coverLarge, picturePack, slug, ascii, clean, title: s => clean(s).replace(/[\x03\x04]/g, ""), paragraphs, setHyphenationPatterns, hyphenate};
   if (typeof module !== "undefined" && module.exports) module.exports = api; else root.BookConvert = api;
 })(typeof globalThis !== "undefined" ? globalThis : this);
