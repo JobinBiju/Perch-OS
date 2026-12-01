@@ -86,11 +86,13 @@ then copy the `dict` folder to the card. Without a card reader, `python put.py d
 
 ### Cloud sync (optional)
 
-Reading positions can be shared between your devices, including the [e-paper Perch](https://github.com/JobinBiju/Perch-OS-E-Paper), through a small Cloudflare Worker on the free tier. It lives in its own repo, **[Perch-Cloud](https://github.com/JobinBiju/Perch-Cloud)**, which also documents the contract the firmwares follow and how to deploy your own.
+Reading positions can be shared between your devices, including the [e-paper Perch, Perch OS Ink](https://github.com/JobinBiju/Perch-OS-Ink), through a small Cloudflare Worker on the free tier. It lives in its own repo, **[Perch-Cloud](https://github.com/JobinBiju/Perch-Cloud)**, which also documents the contract the firmwares follow and how to deploy your own.
 
 A device saves its position when you leave the reader or it goes to sleep, and fetches the newest one when a book is opened; the most recently read position wins, and the reader shows "Synced from …" when it moves. Bookmarks and highlights are merged between devices too: each is sent when it is made or removed and whenever a book is opened. There are no accounts: every device holds the same long random **home key**.
 
-To switch it on, open the portal, choose **Set up cloud sync**, enter your Worker's address, press **Generate** for a key and save; the page sends both to every paired device. Over USB the same is `sync <address> <key>` on the serial console. Only book file names, positions, device names, and the words of your bookmarks and highlights (with any notes you write on them) leave your network.
+To switch it on, open the portal, choose **Set up cloud sync**, enter your Worker's address, press **Generate** for a key and save; the page sends both to every paired device. Over USB the same is `sync <address> <key>` on the serial console. Only book file names, positions, device names, and the words of your bookmarks and highlights (with any notes you write on them) leave your network, unless you use the shelf below.
+
+The Worker also serves this portal at its own address, for adding books when no Perch is awake. Sign in there with the home key, and add books as usual: they are converted in the browser and stored on the Worker's **shelf**, in your own Cloudflare account, and each Perch downloads them the next time it is online. Every Perch gets every shelf book, and deleting a book there removes it from each device at its next sync.
 
 Each book's cover goes along as a sidecar, `name.cov` next to `name.txt`: 4 header bytes (`PC`, width, height) and a 160x240 RGB565 image that the browser scales from the EPUB's cover. The board averages it down to its 32x48 list tile and the 48x72 tile of the portrait reading menu and rounds the corners; books without a cover get a coloured tile with the title's initials. Older, smaller sidecars still load. For e-paper Perches the portal also sends `name.cvl`, a 480x720 8-bit grey cover (`PL`, width and height as 16-bit little-endian) for their full-screen sleep image; this firmware accepts and deletes that file but does not use it.
 

@@ -341,7 +341,7 @@
 <div id="app"></div>
 <input type="file" id="pick" accept=".epub,application/epub+zip" multiple hidden>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
-<script src="/convert.js?v=img"></script>
+<script src="/convert.js?v=shelf"></script>
 <script>
 // One page for every Perch on the network. Each device serves the same API and issues its own token when this browser
 // types the code shown on it; the page keeps a token per device and merges their libraries.
@@ -391,18 +391,54 @@ async function get(url, ms = 4000) {
   const c = new AbortController(), t = setTimeout(() => c.abort(), ms);
   try { const r = await fetch(url, {signal: c.signal}); if (!r.ok) { const e = new Error(await r.text() || r.status); e.status = r.status; throw e; } return r; } finally { clearTimeout(t); }
 }
-const post = (d, path) => fetch(withT(d, path), {method: "POST"}).then(async r => { if (!r.ok) { const e = new Error(await r.text() || r.status); e.status = r.status; throw e; } return r; });
+// ---- served from the sync Worker instead of a device: the home key signs in, the Worker's shelf stands in for "this
+// device", and the other devices are known only by the reports they leave there.
+const C = {on: false, key: store.key || "", pos: {}, shelf: {}, owner: null, at: 0};
+async function cw(path, opt = {}) {
+  const r = await fetch(path, {...opt, headers: {authorization: "Bearer " + C.key, ...(opt.headers || {})}});
+  if (!r.ok) { let m = ""; try { m = (await r.json()).error; } catch (e) {} const e = new Error(m || "sync service: " + r.status); e.status = r.status; throw e; } return r;
+}
+const nice = f => f.replace(/\.txt$/, "").replace(/[-_]+/g, " ").replace(/^./, c => c.toUpperCase());
+const texts = {};   // a shelf book's chapter titles, read off its text once per upload
+async function cloudApi(path, method) {   // the device API, answered from the Worker
+  const u = new URL(path, location.origin), f = u.searchParams.get("file"), as = v => ({json: async () => v});
+  if (u.pathname === "/api/cover") return cw("/v1/shelf/" + f.replace(/\.txt$/, ".cov"));
+  if (u.pathname === "/api/delete") return cw("/v1/shelf/" + f, {method: "DELETE"});
+  if (u.pathname === "/api/sync") return as({url: location.origin, key: C.key, on: true, err: ""});
+  if (u.pathname === "/api/book") {
+    const m = C.shelf[f] || {}, k = f + "@" + m.t, pos = C.pos[f];
+    if (!texts[k]) texts[k] = [...(await (await cw("/v1/shelf/" + f)).text()).matchAll(/\x01([^\n]*)\n/g)].map(x => x[1].slice(0, 90));
+    return as({file: f, title: m.title || nice(f), author: m.author || "", size: m.size, added: m.t, pct: pos ? pos.pct : -1, ch: pos ? pos.ch : -1, nch: texts[k].length, chapters: texts[k]});
+  }
+  return as({});
+}
+const dget = (d, path, ms) => d.cloud ? cloudApi(path) : get(withT(d, path), ms);
+async function refreshCloud() {
+  let sh, pos, dv;
+  try { [sh, pos, dv] = await Promise.all(["/v1/shelf", "/v1/pos", "/v1/dev"].map(async p => (await cw(p)).json())); }
+  catch (e) { if (e.status === 401) { S.self.paired = false; S.pairFor = S.self; } else toast("Could not reach the sync service"); return render(); }
+  C.pos = pos; C.shelf = {}; C.owner = sh.owner; C.at = Date.now(); let used = 0;
+  for (const it of sh.items) if (!it.del) { C.shelf[it.f] = it; used += it.size; }
+  const book = (f, pct) => { const m = C.shelf[f] || {}; return {file: f, title: m.title || nice(f), author: m.author || "", size: m.size || 0, pct, cover: !!C.shelf[f.replace(/\.txt$/, ".cov")]}; };
+  const mine = Object.keys(C.shelf).filter(f => f.endsWith(".txt"));
+  Object.assign(S.self, {online: true, paired: true, seen: Date.now(), books: mine.map(f => book(f, pos[f] ? pos[f].pct : -1)), info: {sync: true, books: mine.length, battery: {present: false}, storage: {used}}});
+  const devs = {[S.self.id]: S.self};
+  for (const r of dv.items) devs[r.id] = {id: r.id, name: r.name, kind: r.kind, type: r.type, report: true, online: false, paired: true, self: false, seen: r.t * 1000, host: "",
+    info: {books: r.books.length, battery: r.bat == null ? {present: false} : {present: true, pct: r.bat, charging: !!r.charging}, storage: {free: r.free}}, books: r.books.map(b => ({...book(b.f, b.pct), cover: false}))};
+  S.devs = devs; S.pairFor = null; render();
+}
+const post = (d, path) => d.cloud ? cloudApi(path, "POST") : fetch(withT(d, path), {method: "POST"}).then(async r => { if (!r.ok) { const e = new Error(await r.text() || r.status); e.status = r.status; throw e; } return r; });
 function remember(d) { store.devs[d.id] = {id: d.id, name: d.name, kind: d.kind, type: d.type, host: d.host, ip: d.ip, token: d.token, info: d.info, books: d.books, seen: d.seen}; save(); }
-const short = d => d.name.replace(/^perch\s+/i, "") || d.name;   // "Perch Sticky" is "Sticky" where every name starts the same
+const short = d => d.cloud ? "Shelf" : d.name.replace(/^perch\s+/i, "") || d.name;   // "Perch Sticky" is "Sticky" where every name starts the same
 const online = () => Object.values(S.devs).filter(d => d.online);
 const usable = () => online().filter(d => d.paired);
 
 // ---- loading
 async function probe(d) {   // refresh one device: info, then its books if this browser is paired with it
   try {
-    const info = await (await get(withT(d, "/api/info"), d.self ? 6000 : 3000)).json();
+    const info = await (await dget(d, "/api/info", d.self ? 6000 : 3000)).json();
     Object.assign(d, {id: info.id, name: info.name, kind: info.kind, type: info.type, host: info.host, ip: info.ip || d.ip, info, online: true, paired: info.paired, seen: Date.now()});
-    if (d.paired) { try { d.books = (await (await get(withT(d, "/api/books"), 8000)).json()).books.filter(b => b.file); } catch (e) {} }
+    if (d.paired) { try { d.books = (await (await dget(d, "/api/books", 8000)).json()).books.filter(b => b.file); } catch (e) {} }
     else d.books = d.books || [];
   } catch (e) { d.online = false; d.paired = !!d.token; }
   return d;
@@ -412,11 +448,12 @@ async function flushPending() {   // deletes that were asked for while a device 
   save();
 }
 async function refresh(scan) {
+  if (C.on) return refreshCloud();
   await probe(S.self);
   if (!S.self.paired) { S.pairFor = S.self; return render(); }
   remember(S.self);
   let peers = [];
-  try { const j = await (await get(withT(S.self, "/api/devices" + (scan ? "?scan=1" : "")))).json(); peers = j.peers; S.scanning = j.scanning; } catch (e) {}
+  try { const j = await (await dget(S.self, "/api/devices" + (scan ? "?scan=1" : ""))).json(); peers = j.peers; S.scanning = j.scanning; } catch (e) {}
   const want = {};   // by ip: found now, or remembered from before
   for (const p of peers) want[p.ip] = {ip: p.ip, host: p.host};
   for (const r of Object.values(store.devs)) if (r.id !== S.self.id && !want[r.ip]) want[r.ip] = r;
@@ -430,6 +467,12 @@ async function refresh(scan) {
   if (S.scanning) setTimeout(() => refresh(false), 3500);   // the device's network scan takes a few seconds
 }
 async function boot() {
+  try { C.on = (await (await get("/v1/hello", 4000)).json()).perch === "cloud"; } catch (e) {}   // only the Worker answers this
+  if (C.on) {
+    S.self = {self: true, cloud: true, id: "shelf", name: "Cloud shelf", kind: "Sync service", type: "cloud", host: location.host, ip: location.host, books: []};
+    if (!C.key) { S.pairFor = S.self; return render(); }
+    return refreshCloud();
+  }
   S.self = {self: true, ip: location.hostname};
   try {
     const info = await (await get("/api/info", 6000)).json();
@@ -445,7 +488,7 @@ const covers = {};
 async function coverUrl(d, file) {
   const k = d.id + "/" + file; if (k in covers) return covers[k];
   try {
-    const v = new DataView(await (await get(withT(d, "/api/cover?file=" + encodeURIComponent(file)), 8000)).arrayBuffer());
+    const v = new DataView(await (await dget(d, "/api/cover?file=" + encodeURIComponent(file), 8000)).arrayBuffer());
     if (v.getUint8(0) !== 0x50 || v.getUint8(1) !== 0x43) throw 0;
     const w = v.getUint8(2), h = v.getUint8(3), c = document.createElement("canvas"); c.width = w; c.height = h;
     const g = c.getContext("2d"), im = g.createImageData(w, h), px = im.data;
@@ -481,7 +524,8 @@ function library() {
 const progress = pct => pct < 0 ? `<span class="prog"><span class="new">New</span></span>` : pct >= 100 ? `<span class="prog"><span></span><b class="fin">Finished</b></span>`
   : `<span class="prog"><span class="hl"><i style="width:${pct}%"></i></span><b>${pct ? pct + "%" : "–"}</b></span>`;
 const ahead = b => { const o = b.on.filter(x => x.pct >= 0).sort((x, y) => y.pct - x.pct)[0]; return o ? "on " + short(o.d) : ""; };
-const chip = o => `<span class="chip${o.d.online ? "" : " off"}" title="${esc(o.d.name)}${o.d.online ? "" : " (offline)"}">${ic(o.d.type === "epaper" ? "epaper" : "lcd", 12, o.d.online ? "#1d1b18" : "#6b665e")}${esc(short(o.d))}</span>`;
+const devIc = d => d.type === "epaper" ? "epaper" : d.type === "cloud" ? "cloud" : "lcd";
+const chip = o => `<span class="chip${o.d.online ? "" : " off"}" title="${esc(o.d.name)}${o.d.online ? "" : o.d.report ? " (when it last synced)" : " (offline)"}">${ic(devIc(o.d), 12, o.d.online ? "#1d1b18" : "#6b665e")}${esc(short(o.d))}</span>`;
 const devOrder = () => Object.values(S.devs).sort((a, b) => (b.self - a.self) || (b.online - a.online) || a.name.localeCompare(b.name));
 
 // ---- views
@@ -491,11 +535,11 @@ function header(tab) {
   const mtabs = tab ? `<nav class="mtabs"><a href="#/" class="${tab === "lib" ? "on" : ""}">Library</a><a href="#/notes" class="${tab === "notes" ? "on" : ""}">Notes${cnt}</a></nav>` : "";
   const sync = (S.self.info || {}).sync, host = esc(S.self.host || location.host);
   return `<header class="top"><div class="in"><a class="brand" href="#/">${ic("bird", 22, "#1d1b18", 2.25)}<b>Perch</b></a>${tabs}
-    <div class="acct${S.menu ? " open" : ""}"><button data-act="menu" aria-haspopup="true" aria-expanded="${!!S.menu}"><span class="dot" title="Connected to ${host}"></span><b>${usable().length} ${usable().length === 1 ? "Perch" : "Perches"} paired</b>${ic("down", 14)}</button>
-      ${S.menu ? `<div class="menu" role="menu"><div class="mh"><b>Paired with ${host}</b>${sync ? "Positions and notes sync through your cloud service." : "Positions stay on each device."}</div>
-        <button data-act="sync" role="menuitem">${ic(sync ? "cloud" : "cloudoff", 16)}${sync ? "Cloud sync settings" : "Set up cloud sync"}</button>
-        <button data-act="forget" role="menuitem" class="danger">${ic("logout", 16, "#b42318")}Forget this browser</button></div>` : ""}</div>
-    <button class="pairpill" data-act="forget" title="Forget this browser">${ic("shield", 14, "#2f7d4a")}Paired</button></div></header>${mtabs}`;
+    <div class="acct${S.menu ? " open" : ""}"><button data-act="menu" aria-haspopup="true" aria-expanded="${!!S.menu}"><span class="dot" title="Connected to ${host}"></span><b>${C.on ? "Signed in" : usable().length + (usable().length === 1 ? " Perch" : " Perches") + " paired"}</b>${ic("down", 14)}</button>
+      ${S.menu ? `<div class="menu" role="menu"><div class="mh"><b>${C.on ? "Signed in to" : "Paired with"} ${host}</b>${C.on ? "Books you add here wait on the shelf for each Perch to collect." : sync ? "Positions and notes sync through your cloud service." : "Positions stay on each device."}</div>
+        <button data-act="sync" role="menuitem">${ic(sync ? "cloud" : "cloudoff", 16)}${C.on ? "Address and home key" : sync ? "Cloud sync settings" : "Set up cloud sync"}</button>
+        <button data-act="forget" role="menuitem" class="danger">${ic("logout", 16, "#b42318")}${C.on ? "Sign out" : "Forget this browser"}</button></div>` : ""}</div>
+    <button class="pairpill" data-act="forget" title="${C.on ? "Sign out" : "Forget this browser"}">${ic("shield", 14, "#2f7d4a")}${C.on ? "Signed in" : "Paired"}</button></div></header>${mtabs}`;
 }
 const batGlyph = b => { const p = Math.max(0, Math.min(100, b.pct || 0)), low = p < 25 && !b.charging;   // a battery drawn at its level
   return `<svg aria-hidden="true" width="22" height="12" viewBox="0 0 22 12"><rect x=".75" y=".75" width="18" height="10.5" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.5"/><rect x="20" y="4" width="1.5" height="4" rx=".75" fill="currentColor"/><rect x="2.75" y="2.75" width="${(14 * p / 100).toFixed(1)}" height="6.5" rx="1" fill="${low ? "#b7791f" : "currentColor"}"/></svg>`; };
@@ -504,11 +548,11 @@ function devCard(d) {
   const batTxt = bat.present === false ? "Mains" : (bat.pct != null ? bat.pct + "%" : "–");
   const nb = d.paired && d.online && d.books ? d.books.length : i.books != null ? i.books : (d.books || []).length;
   const seen = d.seen ? new Date(d.seen).toLocaleString([], {weekday: "short", hour: "numeric", minute: "2-digit"}) : "";
-  const act = d.self ? `<span class="tag">Serving this page</span>` : !on ? `<span class="tag">Offline</span>` : d.paired ? `<a class="tag go" href="http://${esc(d.ip)}/" target="_blank" rel="noopener">Open ↗</a>` : `<a class="tag go" href="#" data-act="pair" data-id="${esc(d.id)}">Pair</a>`;
-  const line = `<span>${batGlyph(bat)}<b>${esc(batTxt)}</b></span><span>${(on ? [bat.charging ? "charging" : "", st.free != null ? fmt(st.free) + " free" : "", nb + (nb === 1 ? " book" : " books")] : ["seen " + seen]).filter(Boolean).join(" · ")}</span>`;
-  return `<article class="dev${on ? "" : " away"}" title="${esc((i.kind || d.kind || "") + " · " + (d.host || d.ip || ""))}"><div class="row toprow" style="gap:10px"><span class="tile">${ic(d.type === "epaper" ? "epaper" : "lcd", 18, on ? "#1d1b18" : "#a19b90", 1.75)}</span>
+  const act = d.self ? `<span class="tag">Serving this page</span>` : d.report ? `<span class="tag">Via the shelf</span>` : !on ? `<span class="tag">Offline</span>` : d.paired ? `<a class="tag go" href="http://${esc(d.ip)}/" target="_blank" rel="noopener">Open ↗</a>` : `<a class="tag go" href="#" data-act="pair" data-id="${esc(d.id)}">Pair</a>`;
+  const line = `${d.cloud ? "" : `<span>${batGlyph(bat)}<b>${esc(batTxt)}</b></span>`}<span>${(d.cloud ? [fmt(st.used || 0) + " used", nb + (nb === 1 ? " book" : " books")] : d.report ? [st.free != null ? fmt(st.free) + " free" : "", nb + (nb === 1 ? " book" : " books"), "synced " + seen] : on ? [bat.charging ? "charging" : "", st.free != null ? fmt(st.free) + " free" : "", nb + (nb === 1 ? " book" : " books")] : ["seen " + seen]).filter(Boolean).join(" · ")}</span>`;
+  return `<article class="dev${on ? "" : " away"}" title="${esc((i.kind || d.kind || "") + " · " + (d.host || d.ip || ""))}"><div class="row toprow" style="gap:10px"><span class="tile">${ic(devIc(d), 18, on ? "#1d1b18" : "#a19b90", 1.75)}</span>
     <div class="grow full"><div class="name"><span class="ell">${esc(d.name)}</span><span class="dot${on ? "" : " off"}"></span></div></div>${act}</div>
-    <div class="mini"><div class="name ell">${esc(d.name)}</div><div class="s13 dim ell">${on ? esc(batTxt) + " · " + (st.free != null ? fmt(st.free) + " free" : "") : "Offline"}</div></div>
+    <div class="mini"><div class="name ell">${esc(d.name)}</div><div class="s13 dim ell">${d.cloud ? fmt(st.used || 0) + " used" : d.report ? "Synced " + esc(seen) : on ? esc(batTxt) + " · " + (st.free != null ? fmt(st.free) + " free" : "") : "Offline"}</div></div>
     <div class="stats full">${line}</div></article>`;
 }
 function libraryView() {
@@ -533,10 +577,10 @@ function libraryView() {
           <div class="row" style="gap:24px"><a class="btn pri" href="#/book/${encodeURIComponent(hero.file)}">Open book</a>${per[hero.file] ? `<a class="ulink" href="#/notes/${encodeURIComponent(hero.file)}">All ${per[hero.file]} highlights and notes</a>` : ""}</div></div></div>
         ${margin.length ? `<aside class="margin"><div class="cap">In the margin</div>${margin.map(x => `<a class="mnote" href="#/notes/${encodeURIComponent(hero.file)}"><span>${esc((x.q || "").length > 90 ? x.q.slice(0, 89) + "…" : x.q || "")}</span><em>${esc([KIND[kindOf(x)], chLabel(hero.file, x.ch), day(x.t)].filter(Boolean).join(" · "))}</em></a>`).join("")}</aside>` : ""}</div></section>` : ""}
     <section class="lib">${sec("All books", String(all.length), `<label class="search">${ic("search", 15)}<input id="q" type="search" placeholder="Search" value="${esc(S.query)}" aria-label="Search title or author"></label><button class="tbtn addbtn" data-act="add">${ic("plus", 15, "#fff")}Add books</button>`)}
-      <div class="drop">${ic("upload", 28, "#2b5d4c")}<b>Drop to add</b><span>EPUBs are converted here in your browser; only the text goes to your devices.</span></div>
-      <div class="list"><div class="cols"><span></span><span>Title</span><span>On <span class="lg">○ offline</span></span><span class="nc">Notes</span><span class="ph">Progress</span></div>
+      <div class="drop">${ic("upload", 28, "#2b5d4c")}<b>Drop to add</b><span>${C.on ? "EPUBs are converted here in your browser, then wait on your shelf for each Perch." : "EPUBs are converted here in your browser; only the text goes to your devices."}</span></div>
+      <div class="list"><div class="cols"><span></span><span>Title</span><span>On ${C.on ? "" : `<span class="lg">○ offline</span>`}</span><span class="nc">Notes</span><span class="ph">Progress</span></div>
         ${rows || `<div class="empty">${all.length ? "No book matches that search" : "No books yet. Add an EPUB, or drop one anywhere on this page."}</div>`}</div></section>
-    <section class="foot2">${sec("Devices", "", `<span class="meta">${online().length} of ${devs.length} online${ago >= 0 ? " · notes synced " + (ago < 1 ? "just now" : ago + " min ago") : ""}</span><button class="tbtn scan" data-act="scan" ${S.scanning ? "disabled" : ""}>${S.scanning ? "Scanning…" : "Scan again"}</button>`)}
+    <section class="foot2">${sec("Devices", "", `<span class="meta">${C.on ? (devs.length - 1) + (devs.length === 2 ? " Perch" : " Perches") + " reporting" : online().length + " of " + devs.length + " online"}${ago >= 0 ? " · notes synced " + (ago < 1 ? "just now" : ago + " min ago") : ""}</span><button class="tbtn scan" data-act="scan" ${S.scanning ? "disabled" : ""}>${S.scanning ? "Scanning…" : C.on ? "Refresh" : "Scan again"}</button>`)}
       <div class="devs">${devs.map(devCard).join("")}</div></section>
   </main><button class="btn lg pri fab" data-act="add">${ic("plus", 18, "#fff")}Add books</button>`;
 }
@@ -551,10 +595,10 @@ function bookView(file) {
   const chRows = chs.slice(from, to).map((t, k) => { const i = from + k; return `<div class="chap${i === now ? " now" : ""}">${numbered ? "" : `<span class="n">${i + 1}</span>`}<span class="grow ell">${esc(t)}</span><span class="s13 dim">${i === now ? "Reading now" : now >= 0 && i < now ? "Read" : ""}</span></div>`; }).join("");
   const copies = b.on.map(o => {
     const d = o.d, c = by[d.id], where = c && c.ch >= 0 && chs[c.ch] ? " · " + chs[c.ch] : "";
-    const pr = !d.online ? `<span class="s13 dim">${o.pct < 0 ? "Not opened" : o.pct + "%"} when last seen</span>` : o.pct < 0 ? `<span class="new">NEW</span>` : `<span class="row" style="gap:10px;min-width:0"><span class="bar"><i style="width:${o.pct}%"></i></span><span class="s13 ell"><b class="b">${o.pct}%</b><span class="dim">${esc(where)}</span></span></span>`;
-    return `<div class="copy"><span class="tile">${ic(d.type === "epaper" ? "epaper" : "lcd", 22, d.online ? "#1d1b18" : "#6b665e", 1.75)}</span>
-      <div style="min-width:0"><div class="b ell" style="line-height:20px;${d.online ? "" : "color:var(--dim)"}">${esc(d.name)}</div><div class="s13 dim ell">${esc(d.kind || "")} · ${d.online ? "online" : "offline"}</div></div>
-      <div class="pr">${pr}</div><div class="act row" style="justify-content:flex-end"><button class="btn" data-act="remove" data-id="${esc(d.id)}" data-file="${esc(file)}" ${d.online && d.paired ? "" : "disabled"}>${d.online ? (d.paired ? "Remove" : "Not paired") : "Offline"}</button></div></div>`;
+    const pr = !d.online ? `<span class="s13 dim">${o.pct < 0 ? "Not opened" : o.pct + "%"} when last ${d.report ? "synced" : "seen"}</span>` : o.pct < 0 ? `<span class="new">NEW</span>` : `<span class="row" style="gap:10px;min-width:0"><span class="bar"><i style="width:${o.pct}%"></i></span><span class="s13 ell"><b class="b">${o.pct}%</b><span class="dim">${esc(where)}</span></span></span>`;
+    return `<div class="copy"><span class="tile">${ic(devIc(d), 22, d.online ? "#1d1b18" : "#6b665e", 1.75)}</span>
+      <div style="min-width:0"><div class="b ell" style="line-height:20px;${d.online ? "" : "color:var(--dim)"}">${esc(d.name)}</div><div class="s13 dim ell">${esc(d.kind || "")}${d.cloud || d.report ? "" : d.online ? " · online" : " · offline"}</div></div>
+      <div class="pr">${pr}</div><div class="act row" style="justify-content:flex-end"><button class="btn" data-act="remove" data-id="${esc(d.id)}" data-file="${esc(file)}" ${d.online && d.paired ? "" : "disabled"}>${d.report ? "Via the shelf" : d.online ? (d.paired ? "Remove" : "Not paired") : "Offline"}</button></div></div>`;
   }).join("");
   const away = b.on.filter(o => !o.d.online).map(o => o.d.name);
   const added = det && det.added > 1e9 ? new Date(det.added * 1000).toLocaleDateString([], {day: "numeric", month: "short", year: "numeric"}) : "–";
@@ -562,14 +606,14 @@ function bookView(file) {
     <div class="bookpage"><div class="left">${coverTile(b, "bigcover")}
         <div class="facts grow"><div><span class="cap">Size</span><b>${fmt(b.size)}</b></div><div><span class="cap">Chapters</span><b>${det ? det.nch : "–"}</b></div><div><span class="cap">Added</span><b>${added}</b></div><div><span class="cap">Format</span><b>Perch text</b></div></div></div>
       <div style="display:flex;flex-direction:column;gap:28px;min-width:0"><div style="display:flex;flex-direction:column;gap:6px"><h1>${esc(b.title)}</h1><div class="dim" style="font-size:17px;line-height:24px">${esc(b.author)}</div></div>
-        <section class="sub" style="gap:12px"><div class="row" style="justify-content:space-between;align-items:baseline"><h2>On your devices</h2><span class="s13 dim">${b.on.length} ${b.on.length === 1 ? "copy" : "copies"}</span></div><div class="panel">${copies}</div></section>
+        <section class="sub" style="gap:12px"><div class="row" style="justify-content:space-between;align-items:baseline"><h2>${C.on ? "Where it is" : "On your devices"}</h2><span class="s13 dim">${b.on.length} ${b.on.length === 1 ? "copy" : "copies"}</span></div><div class="panel">${copies}</div></section>
         ${bookNotes(file)}
-        <div class="row delrow" style="justify-content:space-between;gap:16px;padding-top:4px"><span class="s13 dim">Deleting removes the book from every online device now${away.length ? ", and from " + esc(away.join(" and ")) + " the next time it comes online" : ""}.</span>
+        <div class="row delrow" style="justify-content:space-between;gap:16px;padding-top:4px"><span class="s13 dim">${C.on ? "Deleting takes the book off the shelf. Each Perch removes its copy the next time it syncs." : "Deleting removes the book from every online device now" + (away.length ? ", and from " + esc(away.join(" and ")) + " the next time it comes online" : "") + "."}</span>
           <button class="btn lg danger" data-act="delall" data-file="${esc(file)}">${ic("trash", 16, "#b42318")}Delete from all devices</button></div>
       </div></div></main>`;
 }
 // the lead book: where its furthest reader is, and that chapter's title, asked of that device once
-const heroDev = b => (b.on.filter(o => o.pct >= 0).sort((x, y) => y.pct - x.pct)[0] || b.on[0]).d;
+const heroDev = b => (b.on.filter(o => o.pct >= 0).sort((x, y) => y.pct - x.pct)[0] || b.on[0] || {}).d;
 function ruler(b) {   // one tick a chapter, read ones in ink, the current one marked; a plain bar until the chapters are known
   const h = S.hero, n = h && h.file === b.file ? h.chapters.length : 0;
   if (!n) return `<div class="hp"><span class="bar"><i style="width:${b.pct}%"></i></span><b>${b.pct}%</b></div>`;
@@ -579,13 +623,13 @@ function ruler(b) {   // one tick a chapter, read ones in ink, the current one m
 function heroCh(b, of) { const h = S.hero; if (!h || h.file !== b.file || h.ch < 0) return ""; const t = h.chapters[h.ch] || "", n = h.chapters.length; return (/^(chapter|part|book)\b/i.test(t) ? t : t ? "Chapter " + (h.ch + 1) : "") + (of && t ? " of " + n : ""); }
 async function loadHero(b) {
   if (S.heroFor === b.file) return; S.heroFor = b.file; const d = heroDev(b); if (!d || !d.online || !d.paired) return;
-  try { const j = await (await get(withT(d, "/api/book?file=" + encodeURIComponent(b.file)), 15000)).json(); S.hero = {file: b.file, ch: j.ch, chapters: j.chapters}; render(); } catch (e) {}
+  try { const j = await (await dget(d, "/api/book?file=" + encodeURIComponent(b.file), 15000)).json(); S.hero = {file: b.file, ch: j.ch, chapters: j.chapters}; render(); } catch (e) {}
 }
 async function loadDetail(file) {   // chapters from the first device that answers, and where each device's reader is
   const b = library().find(x => x.file === file); if (!b) return;
   const det = {file, chapters: [], nch: 0, ch: -1, added: 0, by: {}}; let best = -2;
   await Promise.all(b.on.filter(o => o.d.online && o.d.paired).map(async o => {
-    try { const j = await (await get(withT(o.d, "/api/book?file=" + encodeURIComponent(file)), 15000)).json(); det.by[o.d.id] = j; N.chs[file] = N.chs[file] || j.chapters; if (!det.chapters.length) { det.chapters = j.chapters; det.nch = j.nch; det.added = j.added; } if (j.pct > best) { best = j.pct; det.ch = j.ch; } } catch (e) {}
+    try { const j = await (await dget(o.d, "/api/book?file=" + encodeURIComponent(file), 15000)).json(); det.by[o.d.id] = j; N.chs[file] = N.chs[file] || j.chapters; if (!det.chapters.length) { det.chapters = j.chapters; det.nch = j.nch; det.added = j.added; } if (j.pct > best) { best = j.pct; det.ch = j.ch; } } catch (e) {}
   }));
   if (location.hash === "#/book/" + encodeURIComponent(file)) { S.detail = det; render(); }
 }
@@ -594,7 +638,7 @@ function pairView() {
   return `<div class="pairwrap"><div class="row" style="gap:12px"><span class="logo" style="width:40px;height:40px;border-radius:11px">${ic("bird", 23, "#fff")}</span><span style="font-size:22px;font-weight:700">Perch</span></div>
     <form class="paircard" id="pairform" autocomplete="off"><div style="display:flex;flex-direction:column;gap:8px;text-align:center"><h1>Pair this browser</h1>
       <p class="dim">Enter the code shown on your Perch. On the device, open <b class="b" style="color:var(--text)">Settings, then Portal</b>.</p></div>
-      <div class="devchip"><span class="tile" style="width:36px;height:36px;border-radius:10px;background:none">${ic(d.type === "epaper" ? "epaper" : "lcd", 18, "#1d1b18", 1.75)}</span>
+      <div class="devchip"><span class="tile" style="width:36px;height:36px;border-radius:10px;background:none">${ic(devIc(d), 18, "#1d1b18", 1.75)}</span>
         <span class="grow"><span class="b ell" style="display:block;line-height:20px">${esc(d.name || "Perch")}</span><span class="s13 dim ell" style="display:block">${esc((d.host || "") + " · " + (d.ip || ""))}</span></span><span class="pill on"><i></i>Online</span></div>
       <div class="code" role="group" aria-label="Pairing code">${[0, 1, 2].map(k => `<input inputmode="numeric" aria-label="Digit ${k + 1}">`).join("")}<i></i>${[3, 4, 5].map(k => `<input inputmode="numeric" aria-label="Digit ${k + 1}">`).join("")}</div>
       <div class="row s13 dim" id="left" style="justify-content:center;gap:6px;margin-top:-8px">${ic("timer", 14, "#6b665e")}<span>${i.pairing ? "A new code appears in 0:" + String(i.left).padStart(2, "0") : "Open Settings, then Portal on the device to see the code"}</span></div>
@@ -602,6 +646,30 @@ function pairView() {
       <div class="msg" id="pairmsg"></div>
       <button class="btn pri wide" type="submit">Pair</button>${peer ? `<button class="btn wide" type="button" data-act="pairback">Not now</button>` : ""}</form>
     <div class="row s13 dim" style="gap:8px;text-align:center">${ic("lock", 14, "#6b665e")}No account needed. The code and your books stay on your own network.</div></div>`;
+}
+function keyView() {   // hosted: the home key is the sign-in
+  return `<div class="pairwrap"><div class="row" style="gap:12px"><span class="logo" style="width:40px;height:40px;border-radius:11px">${ic("bird", 23, "#fff")}</span><span style="font-size:22px;font-weight:700">Perch</span></div>
+    <form class="paircard" id="keyform" autocomplete="off"><div style="display:flex;flex-direction:column;gap:8px;text-align:center"><h1>Open your shelf</h1>
+      <p class="dim">Enter your home key: the one your Perches use for cloud sync. A device's own portal shows it under <b class="b" style="color:var(--text)">Cloud sync settings</b>.</p></div>
+      <label class="field"><span class="cap">Home key</span><input id="hkey" type="password" autocomplete="off" spellcheck="false" placeholder="a long random key" aria-label="Home key"></label>
+      <label class="keep"><input type="checkbox" id="keep" checked><span class="box on">${ic("check", 14, "#fff", 3)}</span><span>Remember the key in this browser</span></label>
+      <div class="msg" id="pairmsg"></div>
+      <button class="btn pri wide" type="submit">Open</button><button class="btn wide" type="button" id="newkey">I have no key yet</button></form>
+    <div class="row s13 dim" style="gap:8px;text-align:center">${ic("lock", 14, "#6b665e")}No account needed. The key is the only way in, so keep it private.</div></div>`;
+}
+function wireKey() {
+  const inp = $("#hkey"), msg = $("#pairmsg"); inp.focus();
+  $("#keep").onchange = e => e.target.nextElementSibling.classList.toggle("on", e.target.checked);
+  $("#newkey").onclick = () => { const a = new Uint8Array(24); crypto.getRandomValues(a); inp.type = "text"; inp.value = [...a].map(b => b.toString(16).padStart(2, "0")).join(""); msg.textContent = "A new key. Copy it somewhere safe: every Perch needs it, and it cannot be recovered."; };
+  $("#keyform").onsubmit = async e => {
+    e.preventDefault(); const key = inp.value.trim();
+    if (key.length < 24 || key.length > 128) { msg.textContent = "A home key is 24 to 128 characters"; return; }
+    C.key = key;
+    try { const j = await (await cw("/v1/shelf")).json(); if (j.owner === false && !confirm("This shelf belongs to a different home key, so books cannot be added with this one. Open it anyway?")) { C.key = ""; return; } }
+    catch (err) { C.key = ""; msg.textContent = err.status === 401 ? "The service did not accept that key" : "Could not reach the sync service"; return; }
+    if ($("#keep").checked) { store.key = key; save(); }
+    S.self.paired = true; S.pairFor = null; await refreshCloud(); loadNotes(true);
+  };
 }
 function addDialog() {
   const a = S.add, devs = Object.values(S.devs).sort((x, y) => (y.self - x.self) || x.name.localeCompare(y.name));
@@ -616,7 +684,7 @@ function addDialog() {
   const targets = devs.map(d => {
     const can = d.online && d.paired, sel = can && a.targets.has(d.id), st = (d.info || {}).storage || {};
     return `<label class="target${sel ? " sel" : ""}${can ? "" : " dis"}"><input type="checkbox" data-target="${esc(d.id)}" ${sel ? "checked" : ""} ${can && !a.sending ? "" : "disabled"}><span class="box">${sel ? ic("check", 14, "#fff", 3) : ""}</span>
-      <span class="grow"><span class="b" style="display:block;line-height:20px">${esc(d.name)}</span><span class="s13 dim ell" style="display:block">${!d.online ? "Offline. It will not receive these now" : !d.paired ? "Not paired with this browser" : fmt(st.free || 0) + " free"}</span></span>${ic(d.type === "epaper" ? "epaper" : "lcd", 18, can ? "#1d1b18" : "#6b665e", 1.75)}</label>`;
+      <span class="grow"><span class="b" style="display:block;line-height:20px">${esc(d.name)}</span><span class="s13 dim ell" style="display:block">${d.cloud ? "Every Perch collects them the next time it syncs" : d.report ? "Collects them from the shelf" : !d.online ? "Offline. It will not receive these now" : !d.paired ? "Not paired with this browser" : fmt(st.free || 0) + " free"}</span></span>${ic(devIc(d), 18, can ? "#1d1b18" : "#6b665e", 1.75)}</label>`;
   }).join("");
   const count = [...a.targets].filter(id => S.devs[id] && S.devs[id].online && S.devs[id].paired).length;
   const sum = [n.ready && n.ready + " ready", n.conv && n.conv + " converting", n.skip && n.skip + " skipped"].filter(Boolean).join(" · ") || "Choose EPUB files to add";
@@ -626,11 +694,18 @@ function addDialog() {
     <button class="morefiles" data-act="choose" ${a.sending ? "disabled" : ""}>${ic("plus", 16)}${a.items.length ? "Add more files" : "Choose EPUB files"}</button>
     <div style="display:flex;flex-direction:column;gap:10px"><div class="cap">Send to</div><div style="display:flex;flex-direction:column;gap:8px">${targets}</div></div>
     <div class="dfoot"><span class="s13 dim">${sum}</span><div class="row" style="gap:12px;flex:1;justify-content:flex-end"><button class="btn lg" data-act="closeadd">${a.done ? "Done" : "Cancel"}</button>
-      <button class="btn lg pri" data-act="send" ${!a.sending && n.ready && !n.conv && count && !a.done ? "" : "disabled"}>${ic("send", 16)}${a.sending ? "Sending…" : "Send to " + count + (count === 1 ? " device" : " devices")}</button></div></div></div></div>`;
+      <button class="btn lg pri" data-act="send" ${!a.sending && n.ready && !n.conv && count && !a.done ? "" : "disabled"}>${ic("send", 16)}${a.sending ? "Sending…" : C.on ? "Put on the shelf" : "Send to " + count + (count === 1 ? " device" : " devices")}</button></div></div></div></div>`;
 }
 
 function syncDialog() {
   const y = S.sync, n = usable().length;
+  if (C.on) return `<div class="scrim" data-act="closesync"><div class="dialog" role="dialog" aria-label="Address and home key"><span class="grab"></span>
+    <div class="row" style="justify-content:space-between"><h2>Address and home key</h2><button class="x" aria-label="Close" data-act="closesync">${ic("x", 18)}</button></div>
+    <p class="dim">Every Perch needs these two values to collect books from the shelf and share reading places. Enter them in a device's own portal under Cloud sync, or over USB with <b class="b">sync &lt;address&gt; &lt;key&gt;</b>.</p>
+    <label class="field"><span class="cap">Service address</span><input id="surl" type="url" readonly value="${esc(y.url)}"></label>
+    <label class="field"><span class="cap">Home key</span><input id="skey" type="text" readonly autocomplete="off" spellcheck="false" value="${esc(y.key)}"></label>
+    <div class="s13 dim" style="min-height:18px">Anyone with the key can read and change your books, positions and notes. Keep it private.</div>
+    <div class="dfoot"><div class="row" style="gap:12px;flex:1;justify-content:flex-end"><button class="btn lg pri" data-act="closesync">Done</button></div></div></div></div>`;
   return `<div class="scrim" data-act="closesync"><div class="dialog" role="dialog" aria-label="Cloud sync"><span class="grab"></span>
     <div class="row" style="justify-content:space-between"><h2>Cloud sync</h2><button class="x" aria-label="Close" data-act="closesync">${ic("x", 18)}</button></div>
     <p class="dim">Your devices save where you are in each book to your own sync service and pick up the newest position when a book is opened. They all need the same address and home key; saving here sends both to every paired device that is online.</p>
@@ -653,14 +728,14 @@ async function loadChapters(files) {   // one book at a time, from a device that
   for (const f of files) {
     if (f in N.chs) continue; const b = library().find(x => x.file === f), o = b && b.on.find(o => o.d.online && o.d.paired); if (!o) continue;
     N.chs[f] = null;
-    try { N.chs[f] = (await (await get(withT(o.d, "/api/book?file=" + encodeURIComponent(f)), 15000)).json()).chapters; render(); } catch (e) { delete N.chs[f]; }
+    try { N.chs[f] = (await (await dget(o.d, "/api/book?file=" + encodeURIComponent(f), 15000)).json()).chapters; render(); } catch (e) { delete N.chs[f]; }
   }
 }
 // a chapter as the device names it: "Ch 6" for a title like "6 Wada" or "Chapter 6", else the title; nothing until the titles are known
 function chLabel(file, ch) { const t = (N.chs[file] || [])[ch]; if (t == null) return ""; const m = /^(?:chapter\s+)?(\d+)(?:\s|$|[.:])/i.exec(t); return m ? "Ch " + m[1] : t.length > 28 ? t.slice(0, 27) + "…" : t; }
 async function cloudCfg() {
   if (N.cloud !== undefined) return N.cloud;
-  try { const j = await (await get(withT(S.self, "/api/sync"))).json(); N.cloud = j.url && j.key ? {url: j.url, key: j.key} : null; } catch (e) { return null; }
+  try { const j = await (await dget(S.self, "/api/sync")).json(); N.cloud = j.url && j.key ? {url: j.url, key: j.key} : null; } catch (e) { return null; }
   return N.cloud;
 }
 async function cloud(path, opt = {}) {
@@ -669,7 +744,7 @@ async function cloud(path, opt = {}) {
   if (!r.ok) throw new Error("sync service: " + r.status); return r.json();
 }
 async function loadNotes(force) {
-  if (N.busy || S.pairFor || (!force && N.items && Date.now() - N.at < 60000)) return;
+  if (N.busy || S.pairFor || (!force && N.items && Date.now() - N.at < (C.on ? 600000 : 60000))) return;
   N.busy = true;
   try { if (await cloudCfg()) { N.items = await cloud("/v1/notes"); N.at = Date.now(); N.err = ""; } else N.items = null; }
   catch (e) { N.err = "Could not reach the sync service"; }
@@ -750,10 +825,10 @@ function render() {
   const app = $("#app"), fid = document.activeElement && document.activeElement.id, q = fid === "q" || fid === "nq", pos = q ? document.activeElement.selectionStart : 0;
   const draft = $("#ntext") ? $("#ntext").value : null;
   const m = /^#\/book\/(.+)$/.exec(location.hash), nm = /^#\/notes(?:\/(.+))?$/.exec(location.hash);
-  app.innerHTML = S.pairFor ? pairView() : (m ? bookView(decodeURIComponent(m[1])) : nm ? notesView(nm[1] && decodeURIComponent(nm[1])) : libraryView()) + (S.add ? addDialog() : "") + (S.sync ? syncDialog() : "");
+  app.innerHTML = S.pairFor ? (C.on ? keyView() : pairView()) : (m ? bookView(decodeURIComponent(m[1])) : nm ? notesView(nm[1] && decodeURIComponent(nm[1])) : libraryView()) + (S.add ? addDialog() : "") + (S.sync ? syncDialog() : "");
   if (q && $("#" + fid)) { $("#" + fid).focus(); $("#" + fid).setSelectionRange(pos, pos); }
   if ($("#ntext")) { if (draft !== null) $("#ntext").value = draft; else { const t = $("#ntext"); t.focus(); t.setSelectionRange(t.value.length, t.value.length); } }
-  if (S.pairFor) wirePair(); else loadCovers();
+  if (S.pairFor) { if (C.on) wireKey(); else wirePair(); } else loadCovers();
 }
 function toast(t) { clearTimeout(S.toastT); let el = $(".toast"); if (!el) { el = document.createElement("div"); el.className = "toast"; document.body.appendChild(el); } el.textContent = t; S.toastT = setTimeout(() => el.remove(), 3500); }
 
@@ -805,14 +880,21 @@ async function pump() {   // one conversion at a time
     if (!b.chapters.length) throw new Error("No text found in this EPUB");
     it.title = b.title; it.text = b.text; it.slug = BookConvert.slug(b.title); it.cov = null;
     if (b.cover) { try { it.cov = await BookConvert.coverBytes(zip, b.cover); it.cvl = await BookConvert.coverLarge(zip, b.cover); } catch (e) {} }
-    it.img = null; if (b.pictures.length && usable().some(d => d.type === "epaper")) { try { it.img = await BookConvert.picturePack(zip, b.pictures, b.cover); } catch (e) {} }   // the book's pictures, for the Perches that show them
+    it.img = null; if (b.pictures.length && (C.on || usable().some(d => d.type === "epaper"))) { try { it.img = await BookConvert.picturePack(zip, b.pictures, b.cover); } catch (e) {} }   // the book's pictures, for the Perches that show them
     it.status = "ready"; it.msg = [b.author, fmt(b.text.length), "ready"].filter(Boolean).join(" · ");
   } catch (e) { it.status = "error"; it.msg = e.message || "Could not read this file"; }
   a.busy = false; if (S.add === a) { render(); pump(); }
 }
 function upload(d, name, blob, onp) {
   return new Promise((res, rej) => {
-    const x = new XMLHttpRequest(); x.open("POST", withT(d, "/api/upload"));
+    const x = new XMLHttpRequest();
+    if (d.cloud) {   // the shelf takes the bytes as they are
+      x.open("PUT", "/v1/shelf/" + encodeURIComponent(name)); x.setRequestHeader("authorization", "Bearer " + C.key);
+      x.upload.onprogress = e => { if (e.lengthComputable && onp) onp(e.loaded / e.total); };
+      x.onload = () => { let m = ""; try { m = JSON.parse(x.responseText).error; } catch (e) {} x.status === 200 ? res() : rej(new Error(m || "upload failed (" + x.status + ")")); }; x.onerror = () => rej(new Error("upload failed"));
+      return x.send(blob);
+    }
+    x.open("POST", withT(d, "/api/upload"));
     x.upload.onprogress = e => { if (e.lengthComputable && onp) onp(e.loaded / e.total); };
     x.onload = () => x.status === 200 ? res() : rej(new Error(x.responseText || "upload failed (" + x.status + ")")); x.onerror = () => rej(new Error("upload failed"));
     const fd = new FormData(); fd.append("file", blob, name); x.send(fd);
@@ -825,18 +907,19 @@ async function sendAll() {
     for (const d of devs) {
       it.msg = "Sending to " + d.name; it.pct = 100 * done / devs.length; render();
       try {
+        if (d.cloud) for (const [ext, has] of [["cov", it.cov], ["cvl", it.cvl], ["img", it.img]]) if (!has && C.shelf[it.slug.replace(/\.txt$/, "." + ext)]) { try { await cw("/v1/shelf/" + it.slug.replace(/\.txt$/, "." + ext), {method: "DELETE"}); } catch (e) {} }   // an older upload's sidecar this one has none of
         await upload(d, it.slug, new Blob([it.text], {type: "text/plain"}), p => { it.pct = 100 * (done + p) / devs.length; const i = $(".file .thin:not(.busy) i"); if (i) i.style.width = it.pct + "%"; });
         if (it.cov) { try { await upload(d, it.slug.replace(/\.txt$/, ".cov"), new Blob([it.cov])); } catch (e) {} }
-        if (it.cvl && d.type === "epaper") { try { await upload(d, it.slug.replace(/\.txt$/, ".cvl"), new Blob([it.cvl])); } catch (e) {} }   // the full-screen cover, only where it is shown
-        if (it.img && d.type === "epaper") { try { await upload(d, it.slug.replace(/\.txt$/, ".img"), new Blob([it.img])); } catch (e) {} }   // and the book's pictures
-      } catch (e) { bad.push(d.name); }
+        if (it.cvl && (d.type === "epaper" || d.cloud)) { try { await upload(d, it.slug.replace(/\.txt$/, ".cvl"), new Blob([it.cvl])); } catch (e) {} }   // the full-screen cover, only where it is shown
+        if (it.img && (d.type === "epaper" || d.cloud)) { try { await upload(d, it.slug.replace(/\.txt$/, ".img"), new Blob([it.img])); } catch (e) {} }   // and the book's pictures
+      } catch (e) { bad.push(d.cloud ? "the shelf (" + e.message + ")" : d.name); }
       done++;
     }
     if (bad.length) { it.status = "error"; it.msg = "Not sent to " + bad.join(", "); failed++; } else { it.status = "sent"; it.msg = "Sent to " + devs.map(d => d.name).join(", "); }
     render();
   }
   a.sending = false; a.done = true; render(); await refresh(false);
-  if (!failed && S.add === a) { S.add = null; render(); toast("Books sent"); }
+  if (!failed && S.add === a) { S.add = null; render(); toast(C.on ? "On the shelf. Each Perch collects it at its next sync" : "Books sent"); }
 }
 
 // ---- actions
@@ -846,7 +929,7 @@ document.addEventListener("click", async e => {
   if (act === "closesync") { if (e.target !== t && !e.target.closest("button[data-act=closesync]")) return; S.sync = null; return render(); }
   e.preventDefault();
   if (act === "menu") { S.menu = !S.menu; return render(); }
-  if (act === "sync") { S.sync = {url: "", key: "", msg: ""}; try { const j = await (await get(withT(S.self, "/api/sync"))).json(); S.sync.url = j.url; S.sync.key = j.key; if (j.err) S.sync.msg = "Last attempt failed: " + j.err; } catch (err) {} render(); }
+  if (act === "sync") { S.sync = {url: "", key: "", msg: ""}; try { const j = await (await dget(S.self, "/api/sync")).json(); S.sync.url = j.url; S.sync.key = j.key; if (j.err) S.sync.msg = "Last attempt failed: " + j.err; } catch (err) {} render(); }
   else if (act === "genkey") { const a = new Uint8Array(24); crypto.getRandomValues(a); $("#skey").value = [...a].map(b => b.toString(16).padStart(2, "0")).join(""); }
   else if (act === "savesync") { const url = $("#surl").value.trim().replace(/\/+$/, ""), key = $("#skey").value.trim(); if (!/^https:\/\//.test(url) || key.length < 24) { S.sync.url = url; S.sync.key = key; S.sync.msg = "Enter an https address and a key of at least 24 characters"; S.sync.bad = true; return render(); } saveSync(url, key); }
   else if (act === "syncoff") saveSync("", "");
@@ -872,14 +955,16 @@ document.addEventListener("click", async e => {
   else if (act === "allch") { S.allCh = !S.allCh; render(); }
   else if (act === "pair") { S.pairFor = S.devs[t.dataset.id]; render(); }
   else if (act === "pairback") { S.pairFor = null; stopPairPoll(); render(); }
+  else if (act === "forget" && C.on) { if (!confirm("Sign out? The key is forgotten in this browser; your books and devices are not touched.")) return; C.key = ""; delete store.key; save(); S.devs = {}; S.self.books = []; N.items = null; N.cloud = undefined; S.pairFor = S.self; render(); }
   else if (act === "forget") { if (!confirm("Forget this browser? You will need the code on the device to pair again.")) return; try { await post(S.self, "/api/unpair"); } catch (err) {} S.self.token = ""; S.self.paired = false; remember(S.self); S.pairFor = S.self; render(); }
   else if (act === "remove") {
-    const d = S.devs[t.dataset.id], f = t.dataset.file; if (!confirm("Remove this book from " + d.name + "?")) return;
+    const d = S.devs[t.dataset.id], f = t.dataset.file; if (!confirm(d.cloud ? "Take this book off the shelf? Every Perch removes its copy the next time it syncs." : "Remove this book from " + d.name + "?")) return;
     try { await post(d, "/api/delete?file=" + encodeURIComponent(f)); toast("Removed from " + d.name); } catch (err) { toast("Could not remove it"); }
     await refresh(false); if (!library().some(b => b.file === f)) location.hash = "#/"; else loadDetail(f);
   } else if (act === "delall") {
     const f = t.dataset.file, b = library().find(x => x.file === f); if (!b || !confirm("Delete \"" + b.title + "\" from all your devices?")) return;
-    for (const o of b.on) { if (o.d.online && o.d.paired) { try { await post(o.d, "/api/delete?file=" + encodeURIComponent(f)); } catch (err) {} } else { store.pending.push({id: o.d.id, file: f}); o.d.books = (o.d.books || []).filter(x => x.file !== f); remember(o.d); } }
+    if (C.on && !b.on.some(o => o.d.cloud)) { try { await cloudApi("/api/delete?file=" + encodeURIComponent(f)); } catch (err) { toast("Could not delete it: " + err.message); return; } }   // only on devices: the shelf still carries the removal to them
+    for (const o of b.on) { if (o.d.online && o.d.paired) { try { await post(o.d, "/api/delete?file=" + encodeURIComponent(f)); } catch (err) {} } else if (!o.d.report) { store.pending.push({id: o.d.id, file: f}); o.d.books = (o.d.books || []).filter(x => x.file !== f); remember(o.d); } }
     save(); toast("Deleted"); location.hash = "#/"; refresh(false);
   }
 });
@@ -895,7 +980,7 @@ document.addEventListener("dragover", e => e.preventDefault());
 document.addEventListener("drop", e => { e.preventDefault(); drag = 0; document.body.classList.remove("dragging"); if (!S.pairFor && e.dataTransfer.files.length) openAdd(e.dataTransfer.files); });
 window.addEventListener("hashchange", () => { S.allCh = false; S.detail = null; N.edit = null; render(); loadNotes(false); const m = /^#\/book\/(.+)$/.exec(location.hash); if (m) loadDetail(decodeURIComponent(m[1])); window.scrollTo(0, 0); });
 boot().then(() => { const m = /^#\/book\/(.+)$/.exec(location.hash); if (m && !S.pairFor) loadDetail(decodeURIComponent(m[1])); loadNotes(true); });
-setInterval(() => { if (!S.pairFor && !S.add && !S.sync && N.edit === null && document.visibilityState === "visible") { refresh(false); loadNotes(false); } }, 30000);
+setInterval(() => { if (!S.pairFor && !S.add && !S.sync && N.edit === null && document.visibilityState === "visible" && (!C.on || Date.now() - C.at > 600000)) { refresh(false); loadNotes(false); } }, 30000);
 </script>
 </body>
 </html>
