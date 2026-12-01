@@ -14,7 +14,7 @@ struct ShelfState {
   uint32_t lastCheck = 0; bool wasOnline = false;
 } sh;
 Preferences shPrefs;   // its own handle: the task must not share the main loop's
-static const uint32_t SHELF_EVERY_MS = 15 * 60000UL, SHELF_REPORT_S = 6 * 3600UL;
+static const uint32_t SHELF_EVERY_MS = 15 * 60000UL, SHELF_REPORT_S = 14 * 60UL;   // a report with every check, so the portal can tell an awake Perch from one that is off
 
 void shelfCheck() { if (syncOn()) sh.want = true; }
 static String shelfKey(const String &f) { uint32_t h = 2166136261u; for (char c : f) { h ^= (uint8_t)c; h *= 16777619u; } char k[12]; snprintf(k, sizeof k, "s%08lx", (unsigned long)h); return k; }
