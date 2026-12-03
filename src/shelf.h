@@ -11,6 +11,7 @@
 struct ShelfState {
   volatile bool want = false, busy = false, ready = false, reportWant = false, reportReady = false;
   String name, body, err; uint32_t t = 0; bool del = false, changed = false;   // one file waiting for the main loop
+  String rename; volatile bool renameReady = false;   // a new name for this Perch, from the report's answer, for the main loop to take
   uint32_t lastCheck = 0; bool wasOnline = false;
 } sh;
 Preferences shPrefs;   // its own handle: the task must not share the main loop's
@@ -79,7 +80,12 @@ void shelfTask(void *) {
     uint32_t now = clockValid() ? (uint32_t)time(nullptr) : 0;
     if (netConnected() && (hsh != lastH || !now || now - lastT > SHELF_REPORT_S)) {
       xSemaphoreTake(netMutex, portMAX_DELAY);
-      { WiFiClientSecure c; HTTPClient h; code = -1; if (shelfBegin(h, c, "/v1/dev/" + portalId())) { h.addHeader("Content-Type", "application/json"); code = h.sendRequest("PUT", (uint8_t *)sh.body.c_str(), sh.body.length()); } h.end(); }
+      { WiFiClientSecure c; HTTPClient h; code = -1; if (shelfBegin(h, c, "/v1/dev/" + portalId())) { h.addHeader("Content-Type", "application/json"); code = h.sendRequest("PUT", (uint8_t *)sh.body.c_str(), sh.body.length()); }
+        // A name given in the phone app comes back with the answer until a report carries it: 1 to 32 bytes, no control characters.
+        if (code == 200 && !sh.renameReady) {
+          JsonDocument d; if (!deserializeJson(d, h.getString())) { String n = (const char *)(d["rename"] | ""); bool ok = n.length() >= 1 && n.length() <= 32 && n != cfg.name; for (char c : n) if ((uint8_t)c < 32 || c == 127) ok = false; if (ok) { sh.rename = n; sh.renameReady = true; } }
+        }
+        h.end(); }
       xSemaphoreGive(netMutex);
       Serial.printf("shelf: report -> %d\n", code);
       if (code == 200) { shPrefs.begin("shelf", false); shPrefs.putUInt("rh", hsh); shPrefs.putUInt("rt", now); shPrefs.end(); }
@@ -90,6 +96,9 @@ void shelfTask(void *) {
 void shelfBegin() { xTaskCreatePinnedToCore(shelfTask, "shelf", 12288, nullptr, 1, nullptr, 0); }
 // the main loop's part: move a finished download into place or remove a book, and build the report
 void shelfLoop() {
+  if (sh.renameReady) {   // kept with the settings, then reported at once so the service stops offering it
+    cfg.name = sh.rename; cfgSave(); Serial.println("shelf: this Perch has a new name"); sh.renameReady = false; shelfCheck();
+  }
   bool online = netConnected();
   if (online && (!sh.wasOnline || millis() - sh.lastCheck > SHELF_EVERY_MS) && !sh.busy && !sh.want) { shelfCheck(); sh.lastCheck = millis(); }
   sh.wasOnline = online;
