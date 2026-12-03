@@ -9,6 +9,7 @@
 
 Preferences prefs;
 SemaphoreHandle_t netMutex = xSemaphoreCreateMutex();   // one TLS session at a time (heap + reliability)
+#define PERCH_VERSION "0.9.0"   // what this Perch reports as its firmware
 struct Settings { String ssid, pass; int bright = 220; int rot = 0 /* 0..3 quarter turns */; bool fahrenheit = false, dark = true, roboSound = true, ambient = false, wifiOn = true, airplane = false; int sleepMin = 0 /* 0 = never */, lightMin = 0, deepMin = 0 /* battery sleep, minutes idle */, accent = 0; long tzOff = 0; String notes, place = "Kalamassery, Kerala", name = "Perch LCD" /* shown by the portal */, syncUrl, syncKey /* cloud sync: the Worker's address and the home key */; } cfg;
 
 // Settings live in NVS namespace "perch". Boards flashed before the rename kept them under "robo":

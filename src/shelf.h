@@ -119,7 +119,7 @@ void shelfLoop() {
     sh.ready = false;
   }
   if (sh.reportWant) {
-    String j = "{\"name\":" + jsonStr(cfg.name) + ",\"kind\":\"2.8\\u2033 LCD\",\"type\":\"lcd\",\"free\":" + String((double)(storageTotal() - storageUsed()), 0) + ",\"books\":[";
+    String j = "{\"name\":" + jsonStr(cfg.name) + ",\"kind\":\"2.8\\u2033 LCD\",\"type\":\"lcd\",\"fw\":\"" PERCH_VERSION "\",\"free\":" + String((double)(storageTotal() - storageUsed()), 0) + ",\"books\":[";
     bool first = true; for (int i = 0; i < nlib; i++) { if (!lib[i].file.length()) continue; if (!first) j += ","; first = false; j += "{\"f\":" + jsonStr(lib[i].file) + ",\"pct\":" + String(lib[i].pct) + "}"; }
     j += "],\"charging\":" + String(bat.charging ? 1 : 0); if (bat.present) j += ",\"bat\":" + String(bat.pct);
     sh.body = j + "}"; sh.reportWant = false;
