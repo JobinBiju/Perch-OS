@@ -29,7 +29,21 @@ static bool shelfName(const String &n) {   // book.txt or a sidecar, with a plai
 static bool shelfBegin(HTTPClient &h, WiFiClientSecure &c, const String &path) {
   c.setInsecure(); c.setHandshakeTimeout(10); h.setTimeout(15000); h.setConnectTimeout(8000);
   if (!h.begin(c, cfg.syncUrl + path)) return false;
+  h.useHTTP10(true);   // the answer then runs to the end of the connection, with no chunk lengths in it, so shelfBody can read it plainly
   h.addHeader("Authorization", "Bearer " + cfg.syncKey); return true;
+}
+// The answer's body, read a piece at a time and pausing while nothing has come. HTTPClient's own getString waits on a
+// slow connection without ever pausing, and after five seconds of that the task watchdog restarts the board.
+static String shelfBody(HTTPClient &h, size_t cap) {
+  String out; auto *st = h.getStreamPtr(); int len = h.getSize(); uint32_t idle = millis(); uint8_t buf[512];
+  if (len > 0) out.reserve(len < (int)cap ? len : cap);
+  while (st && out.length() < cap && millis() - idle < 12000 && (len < 0 || (int)out.length() < len)) {
+    int n = st->available();
+    if (n > 0) { n = st->read(buf, n > (int)sizeof buf ? sizeof buf : n); if (n > 0) { out.concat((const char *)buf, n); idle = millis(); } delay(1); }
+    else if (!st->connected()) break;
+    else delay(10);
+  }
+  return out;
 }
 // hand one file to the main loop and wait until it has been dealt with
 static void shelfHand(const String &name, uint32_t t, bool del) {
@@ -50,7 +64,8 @@ void shelfTask(void *) {
     sh.want = false; sh.busy = true; sh.lastCheck = millis(); sh.err = "";
     String list; int code;
     xSemaphoreTake(netMutex, portMAX_DELAY);
-    { WiFiClientSecure c; HTTPClient h; code = shelfBegin(h, c, "/v1/shelf") ? h.GET() : -1; if (code == 200) list = h.getString(); h.end(); }
+    { WiFiClientSecure c; HTTPClient h; code = shelfBegin(h, c, "/v1/shelf") ? h.GET() : -1; if (code == 200) list = shelfBody(h, 256 * 1024); h.end(); }
+    Serial.printf("shelf: list -> %d, %u bytes\n", code, (unsigned)list.length());
     xSemaphoreGive(netMutex);
     JsonDocument d; int got = 0, gone = 0;
     if (code != 200 || deserializeJson(d, list)) { sh.err = "shelf " + String(code); Serial.printf("shelf: list -> %d\n", code); sh.busy = false; continue; }
@@ -83,7 +98,8 @@ void shelfTask(void *) {
       { WiFiClientSecure c; HTTPClient h; code = -1; if (shelfBegin(h, c, "/v1/dev/" + portalId())) { h.addHeader("Content-Type", "application/json"); code = h.sendRequest("PUT", (uint8_t *)sh.body.c_str(), sh.body.length()); }
         // A name given in the phone app comes back with the answer until a report carries it: 1 to 32 bytes, no control characters.
         if (code == 200 && !sh.renameReady) {
-          JsonDocument d; if (!deserializeJson(d, h.getString())) { String n = (const char *)(d["rename"] | ""); bool ok = n.length() >= 1 && n.length() <= 32 && n != cfg.name; for (char c : n) if ((uint8_t)c < 32 || c == 127) ok = false; if (ok) { sh.rename = n; sh.renameReady = true; } }
+          String ans = shelfBody(h, 1024); int at = ans.indexOf('{');
+          JsonDocument d; if (at >= 0 && !deserializeJson(d, ans.substring(at))) { String n = (const char *)(d["rename"] | ""); bool ok = n.length() >= 1 && n.length() <= 32 && n != cfg.name; for (char c : n) if ((uint8_t)c < 32 || c == 127) ok = false; if (ok) { sh.rename = n; sh.renameReady = true; } }
         }
         h.end(); }
       xSemaphoreGive(netMutex);
