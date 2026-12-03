@@ -359,7 +359,9 @@ void marksSave() {
   auto put = [&](char kind, const String &v) { String k = noteKey(book.file, kind); if (v.length()) prefs.putString(k.c_str(), v); else prefs.remove(k.c_str()); };
   put('m', m); put('h', h); put('x', x); prefs.end(); notesDirty = true; sy.notesGen++;
 }
-void tombAdd(uint32_t id) { if (ntombs == MAX_TOMBS) { for (int i = 1; i < ntombs; i++) tombs[i - 1] = tombs[i]; ntombs--; } tombs[ntombs++] = {id, noteNow()}; }
+// stamped later than the thing removed: the service keeps the newer of two entries, and a note made while the clock
+// ran fast would otherwise come back
+void tombAdd(uint32_t id, uint32_t made) { if (ntombs == MAX_TOMBS) { for (int i = 1; i < ntombs; i++) tombs[i - 1] = tombs[i]; ntombs--; } uint32_t now = noteNow(); tombs[ntombs++] = {id, now > made ? now : made + 1}; }
 const char *markAt(const Mark &m) {   // where a mark points in this copy of the book
   long long now = book.chEnd[m.ch] - book.chText[m.ch]; return book.chText[m.ch] + (m.len > 0 ? min(now, (long long)m.rel * now / m.len) : 0);
 }
@@ -374,7 +376,7 @@ void markInsert(const Mark &m) {   // in reading order
   for (int k = nmarks; k > at; k--) marks[k] = marks[k - 1];
   marks[at] = m; nmarks++;
 }
-void markRemove(int i) { if (i < 0 || i >= nmarks) return; tombAdd(marks[i].id); for (int k = i + 1; k < nmarks; k++) marks[k - 1] = marks[k]; nmarks--; marksSave(); }
+void markRemove(int i) { if (i < 0 || i >= nmarks) return; tombAdd(marks[i].id, marks[i].t); for (int k = i + 1; k < nmarks; k++) marks[k - 1] = marks[k]; nmarks--; marksSave(); }
 // add a mark for this page (1), take it away (-1), or 0 when the list is full
 int markToggle() {
   int i = markHere(); if (i >= 0) { markRemove(i); return -1; }
@@ -469,7 +471,7 @@ void addClipping(const String &words, int ch, int pct) {
   f.printf("%s (%s)\n- Highlight in %s | %d%%%s\n\n%s\n==========\n", book.title.c_str(), book.author.c_str(), where, pct, when, words.c_str());
   f.close();
 }
-void noteRemove(int i, bool save = true) { if (i < 0 || i >= nnotes) return; tombAdd(notes[i].id); for (int k = i + 1; k < nnotes; k++) notes[k - 1] = notes[k]; nnotes--; if (save) marksSave(); }
+void noteRemove(int i, bool save = true) { if (i < 0 || i >= nnotes) return; tombAdd(notes[i].id, notes[i].t); for (int k = i + 1; k < nnotes; k++) notes[k - 1] = notes[k]; nnotes--; if (save) marksSave(); }
 // highlight a range of the open chapter; false when the list is full. Overlapping highlights merge into one.
 bool noteAdd(const Range &r) {
   if (r.empty() || book.ch < 0) return false;
