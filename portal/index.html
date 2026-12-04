@@ -699,12 +699,18 @@ async function runImport() {
   for (const it of a.items.filter(i => i.status === "ready")) {
     it.status = "sending"; it.pct = 0; const c = uuid();
     try {
-      await put("/v1/manga/import/" + a.sid + "/" + c, JSON.stringify({n: latinTitle(it.n).slice(0, 12), title: latinTitle(it.title).slice(0, 80), pages: it.pages}), "application/json");
+      const meta = JSON.stringify({n: latinTitle(it.n).slice(0, 12), title: latinTitle(it.title).slice(0, 80), pages: it.pages}), mpath = "/v1/manga/import/" + a.sid + "/" + c;
+      await put(mpath, meta, "application/json");
       for (let i = 0; i < it.pages; i++) {
         it.msg = "Page " + (i + 1) + " of " + it.pages; it.pct = 100 * i / it.pages; render();
         const jpg = await greyJpeg(await it.r.zip.file(it.r.names[i]).async("blob"));
-        await put("/v1/manga/import/" + a.sid + "/" + c + "/" + (i + 1), jpg, "image/jpeg");
+        await put(mpath + "/" + (i + 1), jpg, "image/jpeg");
       }
+      // the service lets a chapter out once it finds every page; sending its details again asks it to look, and its
+      // list of what is stored can lag a write by up to a minute
+      it.msg = "Checking every page arrived"; it.pct = 100; render();
+      let done = 0; for (let k = 0; k < 8 && !done; k++) { if (k) await new Promise(r => setTimeout(r, 8000)); done = (await (await put(mpath, meta, "application/json")).json()).done; }
+      if (!done) throw new Error("the service has not found every page yet. Import it again later");
       it.status = "sent"; it.msg = it.pages + " pages on the shelf"; it.r = null;
     } catch (e) { it.status = "error"; it.msg = e.status === 429 ? "The service's daily limit was reached. Try again tomorrow" : "Not sent: " + e.message; failed++; }
     render();
