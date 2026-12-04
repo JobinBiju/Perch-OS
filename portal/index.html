@@ -367,11 +367,14 @@
   .fmenu button { display: flex; align-items: center; gap: 10px; height: 36px; padding: 0 10px; border: 0; border-radius: 6px; background: none; font-size: 14px; text-align: left; } .fmenu button:hover { background: var(--bg); } .fmenu .grow { flex: 1; }
   .fmenu hr { border: 0; border-top: 1px solid var(--line); margin: 4px 0; }
   @media (max-width: 760px) { .mg .row2, .mg .frow, .mg .lrow { grid-template-columns: 28px minmax(0, 1fr) auto; } .mg .hs { display: none; } .mg .hrow { display: none; } }
+  .file .chn { width: 64px; height: 30px; border: 1px solid var(--edge); border-radius: 6px; padding: 0 8px; font: inherit; font-size: 13px; margin-right: 4px; }
+  .field select { height: 40px; border: 1px solid var(--edge); border-radius: 8px; padding: 0 10px; font: inherit; background: var(--card); }
 </style>
 </head>
 <body>
 <div id="app"></div>
 <input type="file" id="pick" accept=".epub,application/epub+zip" multiple hidden>
+<input type="file" id="mpick" accept=".cbz,.zip,application/zip,application/vnd.comicbook+zip" multiple hidden>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
 <script src="/convert.js?v=shelf"></script>
 <script>
@@ -628,9 +631,91 @@ function newCount(id) {   // chapters out after the one read last
   const p = M.prog[id], chs = M.chs[id] || []; if (!chs.length) return 0; if (!p) return chs.length;
   const i = chs.findIndex(c => c.c === p.c); return i < 0 ? chs.length : i;
 }
+// ---- importing manga files: each CBZ or ZIP is a chapter. Its pictures are read here in the browser, in name order,
+// made grey and at most 800 px wide, and sent as baseline JPEGs (what a canvas writes) to the service, which hands
+// them to each Sticky like a followed series' chapter. Nothing goes anywhere else.
+const IMG = /\.(jpe?g|png|webp|gif|avif|bmp)$/i;
+const uuid = () => crypto.randomUUID ? crypto.randomUUID() : "10000000-1000-4000-8000-100000000000".replace(/[018]/g, c => (c ^ crypto.getRandomValues(new Uint8Array(1))[0] & 15 >> c / 4).toString(16));
+const latinTitle = t => String(t || "").normalize("NFKC").replace(/[^ -~\u00a0-\u024f]/g, "").replace(/\s+/g, " ").trim().slice(0, 120);
+function guess(name) {   // "One Piece 1201.cbz" -> series "One Piece", chapter "1201"
+  const stem = name.replace(/\.(cbz|zip)$/i, "").replace(/[_]+/g, " ").replace(/\s*[\[(][^\])]*[\])]\s*/g, " ").trim();
+  const m = /^(.*?)[\s\-#.]*(?:c(?:h(?:apter)?)?\.?\s*)?(\d+(?:\.\d+)?)\s*$/i.exec(stem);
+  return m && m[1] ? {series: m[1].trim(), n: m[2].replace(/^0+(?=\d)/, "")} : {series: stem, n: ""};
+}
+async function readCbz(f) {   // the pictures in order, and what ComicInfo.xml says, if there is one
+  const zip = await JSZip.loadAsync(await f.arrayBuffer()), names = Object.keys(zip.files).filter(n => !zip.files[n].dir && IMG.test(n) && !/(^|\/)(__MACOSX|\.)/.test(n));
+  names.sort((a, b) => a.localeCompare(b, undefined, {numeric: true, sensitivity: "base"}));
+  let info = {}; const ci = Object.keys(zip.files).find(n => /(^|\/)ComicInfo\.xml$/i.test(n));
+  if (ci) { const x = await zip.file(ci).async("string"), tag = t => ((new RegExp("<" + t + ">([^<]*)</" + t + ">", "i").exec(x) || [])[1] || "").trim(); info = {series: tag("Series"), n: tag("Number"), title: tag("Title")}; }
+  return {zip, names, info};
+}
+async function greyJpeg(blob) {   // a picture as a grey baseline JPEG at most 800 wide
+  const bm = await createImageBitmap(blob), k = Math.min(1, 800 / bm.width), w = Math.max(1, Math.round(bm.width * k)), h = Math.max(1, Math.round(bm.height * k));
+  const c = document.createElement("canvas"); c.width = w; c.height = h; const g = c.getContext("2d", {willReadFrequently: true});
+  g.fillStyle = "#fff"; g.fillRect(0, 0, w, h); g.imageSmoothingQuality = "high"; g.drawImage(bm, 0, 0, w, h); bm.close && bm.close();
+  const d = g.getImageData(0, 0, w, h), p = d.data; for (let i = 0; i < p.length; i += 4) { const y = (p[i] * 299 + p[i + 1] * 587 + p[i + 2] * 114) / 1000; p[i] = p[i + 1] = p[i + 2] = y; }
+  g.putImageData(d, 0, 0);
+  return new Promise((ok, no) => c.toBlob(b => b ? ok(b) : no(new Error("could not be converted")), "image/jpeg", .85));
+}
+function openImport(files) {
+  const imp = (M.follows || []).filter(f => f.src === "file");
+  if (!S.imp) S.imp = {items: [], sid: imp.length ? imp[0].id : "", title: "", busy: false, done: false};
+  for (const f of files || []) {
+    const g = guess(f.name), it = {file: f, name: f.name, n: g.n, series: g.series, pages: 0, status: "reading", msg: "Reading\u2026", pct: 0};
+    S.imp.items.push(it);
+    readCbz(f).then(r => { it.r = r; it.pages = r.names.length; if (r.info.n) it.n = r.info.n; if (r.info.series) it.series = r.info.series; it.title = r.info.title || "";
+      it.status = it.pages ? "ready" : "error"; it.msg = it.pages ? it.pages + " pages" : "No pictures in this file";
+      if (!S.imp.sid && !S.imp.title) S.imp.title = latinTitle(it.series); render(); })
+      .catch(e => { it.status = "error"; it.msg = "Not a CBZ or ZIP file"; render(); });
+  }
+  render();
+}
+function importDialog() {
+  const a = S.imp, imp = (M.follows || []).filter(f => f.src === "file"), ready = a.items.filter(i => i.status === "ready").length;
+  const rows = a.items.map((f, k) => {
+    const ok = f.status === "sent", err = f.status === "error";
+    const st = f.status === "sending" ? `<span class="thin"><i style="width:${f.pct | 0}%"></i></span><span>${esc(f.msg)}</span>` : esc(f.msg);
+    return `<div class="file${err ? " err" : ""}"><span class="fic${ok ? " ok" : err ? " err" : ""}">${ic(ok ? "check" : err ? "alert" : "book", 18, ok ? "#2f7d4a" : err ? "#b42318" : "#2b5d4c")}</span>
+      <span class="grow"><span class="b ell" style="display:block;line-height:20px">${f.n ? "Chapter " + esc(f.n) : esc(f.name)}${f.title ? " \u00b7 " + esc(f.title) : ""}</span><span class="st">${st}</span></span>
+      ${a.busy ? "" : `<input class="chn" id="chn${k}" aria-label="Chapter number" data-k="${k}" value="${esc(f.n)}" placeholder="No." size="5">`}
+      <button class="rm" aria-label="Remove" data-act="mrmfile" data-k="${k}" ${a.busy ? "disabled" : ""}>${ic("x", 16, "#6b665e")}</button></div>`;
+  }).join("");
+  const pick = `<label class="field"><span class="cap">Series</span><select id="msid" ${a.busy ? "disabled" : ""}>${imp.map(f => `<option value="${esc(f.id)}" ${a.sid === f.id ? "selected" : ""}>${esc(f.title)}</option>`).join("")}<option value="" ${a.sid ? "" : "selected"}>New series\u2026</option></select></label>
+    ${a.sid ? "" : `<label class="field"><span class="cap">Title</span><input id="mtitle" type="text" value="${esc(a.title)}" placeholder="Series title" ${a.busy ? "disabled" : ""}></label>`}`;
+  return `<div class="scrim" data-act="closeimp"><div class="dialog" role="dialog" aria-label="Import manga"><span class="grab"></span>
+    <div class="row" style="justify-content:space-between"><h2>Import manga</h2><button class="x" aria-label="Close" data-act="closeimp">${ic("x", 18)}</button></div>
+    <p class="s13 dim" style="margin:0">Each CBZ or ZIP file is one chapter. Pages are made grey and small here in your browser, then wait on your shelf for each Sticky.</p>
+    ${pick}${rows ? `<div>${rows}</div>` : ""}
+    <button class="morefiles" data-act="mchoose" ${a.busy ? "disabled" : ""}>${ic("plus", 16)}${a.items.length ? "Add more files" : "Choose CBZ or ZIP files"}</button>
+    <div class="dfoot"><span class="s13 dim">${ready ? ready + (ready === 1 ? " chapter" : " chapters") + " ready" : "Choose files to import"}</span><div class="row" style="gap:12px;flex:1;justify-content:flex-end"><button class="btn lg" data-act="closeimp">${a.done ? "Done" : "Cancel"}</button>
+      <button class="btn lg pri" data-act="mimport" ${!a.busy && ready && !a.done && (a.sid || latinTitle(a.title)) ? "" : "disabled"}>${ic("upload", 16)}${a.busy ? "Importing\u2026" : "Import"}</button></div></div></div></div>`;
+}
+async function runImport() {
+  const a = S.imp; a.busy = true; let failed = 0;
+  const put = (path, body, type) => cw(path, {method: "PUT", headers: {"content-type": type}, body});
+  try {
+    if (!a.sid) { const title = latinTitle(a.title); a.sid = uuid(); await put("/v1/manga/import/" + a.sid, JSON.stringify({title}), "application/json"); }
+  } catch (e) { a.busy = false; toast("Could not create the series: " + e.message); a.sid = ""; return render(); }
+  for (const it of a.items.filter(i => i.status === "ready")) {
+    it.status = "sending"; it.pct = 0; const c = uuid();
+    try {
+      await put("/v1/manga/import/" + a.sid + "/" + c, JSON.stringify({n: latinTitle(it.n).slice(0, 12), title: latinTitle(it.title).slice(0, 80), pages: it.pages}), "application/json");
+      for (let i = 0; i < it.pages; i++) {
+        it.msg = "Page " + (i + 1) + " of " + it.pages; it.pct = 100 * i / it.pages; render();
+        const jpg = await greyJpeg(await it.r.zip.file(it.r.names[i]).async("blob"));
+        await put("/v1/manga/import/" + a.sid + "/" + c + "/" + (i + 1), jpg, "image/jpeg");
+      }
+      it.status = "sent"; it.msg = it.pages + " pages on the shelf"; it.r = null;
+    } catch (e) { it.status = "error"; it.msg = e.status === 429 ? "The service's daily limit was reached. Try again tomorrow" : "Not sent: " + e.message; failed++; }
+    render();
+  }
+  a.busy = false; a.done = true; render(); loadManga(true);
+  if (!failed && S.imp === a) { S.imp = null; render(); toast("Imported. Each Sticky collects the chapters at its next check"); }
+}
+
 function mangaView() {
   const sec = (label, meta, right = "") => `<div class="sh"><h2 class="st">${label}</h2>${meta ? `<span class="cnum2">${meta}</span>` : ""}<span class="grow"></span>${right}</div>`;
-  const search = `<label class="search">${ic("search", 15)}<input id="mq" type="search" placeholder="Search MangaDex" value="${esc(M.q)}" aria-label="Search MangaDex"></label>`;
+  const search = `<label class="search">${ic("search", 15)}<input id="mq" type="search" placeholder="Search MangaDex" value="${esc(M.q)}" aria-label="Search MangaDex"></label><button class="tbtn" data-act="mimportopen">${ic("upload", 15)}Import files</button>`;
   if (!C.on) return header("manga") + `<main><section class="mg">${sec("Manga")}<div class="empty">Manga is followed through your sync service. Open the Portal at its address to follow series.</div></section></main>`;
   const fol = M.follows || [], following = new Set(fol.map(f => f.id));
   const results = M.res == null ? "" : `<div class="cap" style="padding:14px 0 10px;border-bottom:1px solid var(--line)">${M.busy ? "Searching\u2026" : M.res.length + (M.res.length === 1 ? " result" : " results") + " from MangaDex \u00b7 English"}</div>`
@@ -643,8 +728,8 @@ function mangaView() {
     const lat = !chs ? "\u2026" : last ? "Ch " + esc(last.n) + (n ? `<span class="nw">${n >= 20 ? "20+" : n} new</span>` : "") : "None in English yet";
     const one = !p ? "Not started" : (p.done ? "Finished Ch " : "Read to Ch ") + esc(p.n) + (p.done ? "" : " \u00b7 p " + p.page + "/" + p.pages) + " on " + esc(devName(p.dev));
     const two = p ? esc(ago(p.t)) : last ? "Ch " + esc(last.n) + " out " + esc(ago(last.t)) : "";
-    return `<div class="row2 frow"><span class="mc" data-mcover="${esc(f.id)}"></span><div style="min-width:0"><div class="ti ell">${esc(f.title)}</div><div class="au ell">Followed ${esc(day(f.t))}</div></div>
-      <div class="lat hs">${lat}</div><div class="two hs">${one}<span>${two}</span></div><div class="end"><button class="btn" data-act="munfollow" data-id="${esc(f.id)}" data-title="${esc(f.title)}">Unfollow</button></div></div>`;
+    return `<div class="row2 frow"><span class="mc" data-mcover="${esc(f.id)}"></span><div style="min-width:0"><div class="ti ell">${esc(f.title)}</div><div class="au ell">${f.src === "file" ? "Imported" : "Followed"} ${esc(day(f.t))}</div></div>
+      <div class="lat hs">${lat}</div><div class="two hs">${one}<span>${two}</span></div><div class="end"><button class="btn" data-act="munfollow" data-id="${esc(f.id)}" data-title="${esc(f.title)}" data-file="${f.src === "file" ? 1 : ""}">${f.src === "file" ? "Remove" : "Unfollow"}</button></div></div>`;
   }).join("");
   const following2 = `<section class="mg">${sec("Following", String(fol.length), `<span class="s13 dim">${esc(checked)}</span><button class="tbtn" data-act="mcheck">Check now</button>`)}
     ${M.err ? `<div class="empty">${esc(M.err)}</div>` : !M.follows ? `<div class="empty">Loading\u2026</div>` : fol.length ? `<div class="row2 frow hrow"><span></span><span>Title</span><span class="hs">Latest</span><span class="hs">Progress</span><span></span></div>${frows}` : `<div class="empty">No series yet. Search MangaDex above and follow one.</div>`}
@@ -967,10 +1052,10 @@ async function notePost(book, item) {   // one change, merged by the service lik
 const plain = it => { const o = {...it}; delete o.book; delete o.same; return o; };
 
 function render() {
-  const app = $("#app"), fid = document.activeElement && document.activeElement.id, q = fid === "q" || fid === "nq" || fid === "mq", pos = q ? document.activeElement.selectionStart : 0;
+  const app = $("#app"), fid = document.activeElement && document.activeElement.id, q = ["q", "nq", "mq", "mtitle"].includes(fid) || /^chn\d+$/.test(fid || ""), pos = q ? document.activeElement.selectionStart : 0;
   const draft = $("#ntext") ? $("#ntext").value : null;
   const m = /^#\/book\/(.+)$/.exec(location.hash), nm = /^#\/notes(?:\/(.+))?$/.exec(location.hash);
-  app.innerHTML = S.pairFor ? (C.on ? keyView() : pairView()) : (m ? bookView(decodeURIComponent(m[1])) : nm ? notesView(nm[1] && decodeURIComponent(nm[1])) : location.hash === "#/manga" ? mangaView() : libraryView()) + (S.add ? addDialog() : "") + (S.sync ? syncDialog() : "");
+  app.innerHTML = S.pairFor ? (C.on ? keyView() : pairView()) : (m ? bookView(decodeURIComponent(m[1])) : nm ? notesView(nm[1] && decodeURIComponent(nm[1])) : location.hash === "#/manga" ? mangaView() : libraryView()) + (S.add ? addDialog() : "") + (S.imp ? importDialog() : "") + (S.sync ? syncDialog() : "");
   if (q && $("#" + fid)) { $("#" + fid).focus(); $("#" + fid).setSelectionRange(pos, pos); }
   if ($("#ntext")) { if (draft !== null) $("#ntext").value = draft; else { const t = $("#ntext"); t.focus(); t.setSelectionRange(t.value.length, t.value.length); } }
   if (S.pairFor) { if (C.on) wireKey(); else wirePair(); } else { loadCovers(); loadMCovers(); }
@@ -1073,6 +1158,7 @@ document.addEventListener("click", async e => {
   if (S.fmenu && (!t || !["fmenu", "fmove", "fnew"].includes(t.dataset.act))) { S.fmenu = null; if (!t) { e.preventDefault(); return render(); } }   // a click elsewhere closes the folder menu
   if (!t) return; const act = t.dataset.act;
   if (act === "closeadd") { if (e.target !== t && !e.target.closest("button[data-act=closeadd]")) return; if (S.add && S.add.sending) return; S.add = null; return render(); }
+  if (act === "closeimp") { if (e.target !== t && !e.target.closest("button[data-act=closeimp]")) return; if (S.imp && S.imp.busy) return; S.imp = null; return render(); }
   if (act === "closesync") { if (e.target !== t && !e.target.closest("button[data-act=closesync]")) return; S.sync = null; return render(); }
   e.preventDefault();
   if (act === "menu") { S.menu = !S.menu; return render(); }
@@ -1092,7 +1178,11 @@ document.addEventListener("click", async e => {
   }
   else if (act === "mcheck") { M.chs = {}; loadManga(true); }
   else if (act === "mfollow") { try { await cw("/v1/manga/" + t.dataset.id, {method: "PUT", headers: {"content-type": "application/json"}, body: JSON.stringify({title: t.dataset.title})}); toast("Following. Each Sticky collects its newest chapter at its next check"); } catch (err) { toast("Could not follow it: " + err.message); } loadManga(true); }
-  else if (act === "munfollow") { if (!confirm("Unfollow \u201c" + t.dataset.title + "\u201d? Each Sticky removes its chapters at its next check.")) return; try { await cw("/v1/manga/" + t.dataset.id, {method: "DELETE"}); toast("Unfollowed"); } catch (err) { toast("Could not unfollow it: " + err.message); } loadManga(true); }
+  else if (act === "munfollow") { const file = !!t.dataset.file; if (!confirm((file ? "Remove \u201c" : "Unfollow \u201c") + t.dataset.title + "\u201d? Each Sticky removes its chapters at its next check.")) return; try { await cw("/v1/manga/" + (file ? "import/" : "") + t.dataset.id, {method: "DELETE"}); toast(file ? "Removed" : "Unfollowed"); } catch (err) { toast("Could not do that: " + err.message); } loadManga(true); }
+  else if (act === "mimportopen") openImport();
+  else if (act === "mchoose") $("#mpick").click();
+  else if (act === "mrmfile") { S.imp.items.splice(+t.dataset.k, 1); render(); }
+  else if (act === "mimport") runImport();
   else if (act === "nreload") { N.err = ""; N.cloud = undefined; render(); loadNotes(true); }
   else if (act === "nexport") exportNotes();
   else if (act === "nedit") { N.edit = +t.dataset.id; render(); }
@@ -1129,16 +1219,20 @@ document.addEventListener("click", async e => {
 document.addEventListener("change", e => {
   if (e.target.dataset.target && S.add) { const id = e.target.dataset.target; e.target.checked ? S.add.targets.add(id) : S.add.targets.delete(id); render(); }
   if (e.target.id === "pick") { openAdd(e.target.files); e.target.value = ""; }
+  if (e.target.id === "mpick") { openImport([...e.target.files]); e.target.value = ""; }
+  if (e.target.id === "msid" && S.imp) { S.imp.sid = e.target.value; render(); }
 });
-document.addEventListener("input", e => { if (e.target.id === "q") { S.query = e.target.value; render(); } else if (e.target.id === "nq") { N.q = e.target.value; render(); } else if (e.target.id === "mq") mangaSearch(e.target.value); });
+document.addEventListener("input", e => { if (e.target.id === "q") { S.query = e.target.value; render(); } else if (e.target.id === "nq") { N.q = e.target.value; render(); } else if (e.target.id === "mq") mangaSearch(e.target.value); else if (e.target.id === "mtitle" && S.imp) S.imp.title = e.target.value; else if (e.target.classList.contains("chn") && S.imp) S.imp.items[+e.target.dataset.k].n = e.target.value.trim(); });
 let drag = 0;
 document.addEventListener("dragenter", e => { e.preventDefault(); if (++drag === 1) document.body.classList.add("dragging"); });
 document.addEventListener("dragleave", e => { e.preventDefault(); if (--drag <= 0) { drag = 0; document.body.classList.remove("dragging"); } });
 document.addEventListener("dragover", e => e.preventDefault());
-document.addEventListener("drop", e => { e.preventDefault(); drag = 0; document.body.classList.remove("dragging"); if (!S.pairFor && e.dataTransfer.files.length) openAdd(e.dataTransfer.files); });
+document.addEventListener("drop", e => { e.preventDefault(); drag = 0; document.body.classList.remove("dragging"); if (S.pairFor || !e.dataTransfer.files.length) return;
+  const fs = [...e.dataTransfer.files], cbz = fs.filter(f => /\.(cbz|zip)$/i.test(f.name));
+  if (C.on && cbz.length && (location.hash === "#/manga" || cbz.length === fs.length)) { if (location.hash !== "#/manga") location.hash = "#/manga"; openImport(cbz); } else openAdd(e.dataTransfer.files); });
 window.addEventListener("hashchange", () => { S.allCh = false; S.detail = null; N.edit = null; S.fmenu = null; render(); loadNotes(false); if (location.hash === "#/manga") loadManga(false); const m = /^#\/book\/(.+)$/.exec(location.hash); if (m) loadDetail(decodeURIComponent(m[1])); window.scrollTo(0, 0); });
 boot().then(() => { const m = /^#\/book\/(.+)$/.exec(location.hash); if (m && !S.pairFor) loadDetail(decodeURIComponent(m[1])); loadNotes(true); if (location.hash === "#/manga") loadManga(true); });
-setInterval(() => { if (!S.pairFor && !S.add && !S.sync && N.edit === null && document.visibilityState === "visible" && (!C.on || Date.now() - C.at > 600000)) { refresh(false); loadNotes(false); } }, 30000);
+setInterval(() => { if (!S.pairFor && !S.add && !S.imp && !S.sync && N.edit === null && document.visibilityState === "visible" && (!C.on || Date.now() - C.at > 600000)) { refresh(false); loadNotes(false); } }, 30000);
 </script>
 </body>
 </html>
