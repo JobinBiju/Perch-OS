@@ -167,7 +167,7 @@ struct CityPickScreen : Screen {
     frame.fillScreen(C.BG); drawStatusBar(); drawTitle("Choose a city");
     int n = count();
     if (!n) {
-      const char *m = cityFind.state == 1 ? "Searching..." : cityFind.state == 2 ? "No city of that name" : netConnected() ? "The search could not be reached" : "Wi-Fi is needed to search";
+      const char *m = cityFind.state == 1 ? "Searching..." : cityFind.state == 2 ? "No city of that name" : netConnected() ? "Search failed" : "Wi-Fi is off";
       text(W / 2, (CONTENT_Y + H) / 2 - (cityFind.state == 1 ? 0 : 10), m, C.TEXT, F16, textdatum_t::middle_center);
       if (cityFind.state != 1) text(W / 2, (CONTENT_Y + H) / 2 + 12, cityFind.state == 2 ? "Go back and try another spelling" : "Go back and try again", C.DIM, F12, textdatum_t::middle_center);
       return;
@@ -178,7 +178,9 @@ struct CityPickScreen : Screen {
       card(MARGIN, y, ROW_W, ROW_H, pressed == i ? C.CARD2 : C.CARD, 10); int cy = y + ROW_H / 2;
       String nm = cityFind.hit[i].name, rg = cityFind.hit[i].region;
       frame.setFont(F16); while (nm.length() > 1 && frame.textWidth(nm) > ROW_W / 2 - 16) nm.remove(nm.length() - 1);
-      int nw = frame.textWidth(nm); frame.setFont(F12); while (rg.length() > 1 && frame.textWidth(rg) > ROW_W - 24 - nw - 12) rg.remove(rg.length() - 1);
+      int nw = frame.textWidth(nm); frame.setFont(F12);
+      if (frame.textWidth(rg) > ROW_W - 24 - nw - 12 && rg.indexOf(',') > 0) rg = rg.substring(0, rg.indexOf(','));   // no room for both: the region says more than the country
+      while (rg.length() > 1 && frame.textWidth(rg) > ROW_W - 24 - nw - 12) rg.remove(rg.length() - 1);
       text(MARGIN + 12, cy, nm.c_str(), C.TEXT, F16, textdatum_t::middle_left); text(W - MARGIN - 12, cy, rg.c_str(), C.DIM, F12, textdatum_t::middle_right);
     }
     frame.clearClipRect();

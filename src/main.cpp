@@ -325,11 +325,11 @@ void handleSerial() {
   static char line[200]; static int n = 0;
   while (Serial.available()) {
     char c = Serial.read();
-    if (n == 0 && strchr("Sb12345pWTrizP", c)) {
+    if (n == 0 && strchr("Sb12345pWTrizPC", c)) {
       displayWake();
       if (c == 'S') screenDump();
       else if (c == 'z') displaySleep();   // display sleep now
-      else if (c == 'C') cityRequest("Springfield");   // a city search, as Settings > Location makes it; the answer is logged
+      else if (c == 'C') { cityRequest("Springfield"); pushScreen(&cityPickScreen); }   // a city search and its list, as Settings > Location > Other city shows them
       else if (c == 'P') panicPrint();     // the last crash since power-on, if any
       else if (c == 'b') popScreen();
       else if (c >= '1' && c <= '5') { if (navDepth == 1) { if (apps[c - '1'].launch) apps[c - '1'].launch(); else pushScreen(apps[c - '1'].screen); } }

@@ -244,7 +244,7 @@ void cityTask(void *) {
   xSemaphoreTake(netMutex, portMAX_DELAY);
   String enc; for (size_t i = 0; i < cityFind.query.length(); i++) { char ch = cityFind.query[i]; if (isalnum(ch)) enc += ch; else { char b[4]; snprintf(b, 4, "%%%02X", (uint8_t)ch); enc += b; } }
   int n = 0, code = -1; bool ok = false;
-  {
+  for (int attempt = 0; attempt < 2 && !ok; attempt++) {   // a first connection now and then fails; the second is made at once
     WiFiClientSecure client; client.setInsecure(); HTTPClient http; http.setTimeout(8000);
     if (http.begin(client, "https://geocoding-api.open-meteo.com/v1/search?count=6&language=en&name=" + enc)) {
       code = http.GET(); String body = code == 200 ? http.getString() : String(""); http.end();
