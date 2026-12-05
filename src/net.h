@@ -10,7 +10,7 @@
 Preferences prefs;
 SemaphoreHandle_t netMutex = xSemaphoreCreateMutex();   // one TLS session at a time (heap + reliability)
 #define PERCH_VERSION "0.9.0"   // what this Perch reports as its firmware
-struct Settings { String ssid, pass; int bright = 220; int rot = 0 /* 0..3 quarter turns */; bool fahrenheit = false, dark = true, roboSound = true, ambient = false, wifiOn = true, airplane = false; int sleepMin = 0 /* 0 = never */, lightMin = 0, deepMin = 0 /* battery sleep, minutes idle */, accent = 0; long tzOff = 0; String notes, place = "Kalamassery, Kerala", name = "Perch LCD" /* shown by the portal */, syncUrl, syncKey /* cloud sync: the Worker's address and the home key */; } cfg;
+struct Settings { String ssid, pass; int bright = 220; int rot = 0 /* 0..3 quarter turns */; bool fahrenheit = false, dark = true, roboSound = true, ambient = false, wifiOn = true, airplane = false; int sleepMin = 0 /* 0 = never */, lightMin = 0, deepMin = 0 /* battery sleep, minutes idle */, accent = 0; long tzOff = 0; float placeLat = 0, placeLon = 0 /* where a place chosen from a search is; 0 0: look the name up */; String notes, place = "Kalamassery, Kerala", name = "Perch LCD" /* shown by the portal */, syncUrl, syncKey /* cloud sync: the Worker's address and the home key */; } cfg;
 
 // Settings live in NVS namespace "perch". Boards flashed before the rename kept them under "robo":
 // copy the known keys across once, then drop the old namespace.
@@ -35,13 +35,13 @@ void cfgLoad() {
   prefs.begin("perch", true);
   cfg.ssid = prefs.getString("ssid", ""); cfg.pass = prefs.getString("pass", "");
   cfg.bright = prefs.getInt("bright", 220); cfg.fahrenheit = prefs.getBool("fahr", false); cfg.dark = prefs.getBool("dark", true); cfg.rot = prefs.getInt("rot", prefs.getBool("flip", false) ? 2 : 0) & 3; cfg.roboSound = prefs.getBool("rsound", true); cfg.ambient = prefs.getBool("ambient", false); cfg.wifiOn = prefs.getBool("wifion", true); cfg.airplane = prefs.getBool("airpl", false); cfg.sleepMin = prefs.getInt("sleep", 0); cfg.lightMin = prefs.getInt("lsleep", 0); cfg.deepMin = prefs.getInt("dsleep", 0); cfg.accent = prefs.getInt("accent", 0);
-  cfg.tzOff = prefs.getLong("tzoff", 0); cfg.notes = prefs.getString("notes", ""); cfg.place = prefs.getString("place", "Kalamassery, Kerala"); cfg.name = prefs.getString("name", "Perch LCD"); cfg.syncUrl = prefs.getString("surl", ""); cfg.syncKey = prefs.getString("skey", "");
+  cfg.tzOff = prefs.getLong("tzoff", 0); cfg.notes = prefs.getString("notes", ""); cfg.place = prefs.getString("place", "Kalamassery, Kerala"); cfg.placeLat = prefs.getFloat("plat", 0); cfg.placeLon = prefs.getFloat("plon", 0); cfg.name = prefs.getString("name", "Perch LCD"); cfg.syncUrl = prefs.getString("surl", ""); cfg.syncKey = prefs.getString("skey", "");
   prefs.end();
 }
 void cfgSave() {
   prefs.begin("perch", false);
   prefs.putString("ssid", cfg.ssid); prefs.putString("pass", cfg.pass); prefs.putInt("bright", cfg.bright);
-  prefs.putBool("fahr", cfg.fahrenheit); prefs.putBool("dark", cfg.dark); prefs.putInt("rot", cfg.rot); prefs.putString("name", cfg.name); prefs.putString("surl", cfg.syncUrl); prefs.putString("skey", cfg.syncKey); prefs.putBool("rsound", cfg.roboSound); prefs.putBool("ambient", cfg.ambient); prefs.putBool("wifion", cfg.wifiOn); prefs.putBool("airpl", cfg.airplane); prefs.putInt("sleep", cfg.sleepMin); prefs.putInt("lsleep", cfg.lightMin); prefs.putInt("dsleep", cfg.deepMin); prefs.putInt("accent", cfg.accent); prefs.putLong("tzoff", cfg.tzOff); prefs.putString("notes", cfg.notes); prefs.putString("place", cfg.place);
+  prefs.putBool("fahr", cfg.fahrenheit); prefs.putBool("dark", cfg.dark); prefs.putInt("rot", cfg.rot); prefs.putString("name", cfg.name); prefs.putFloat("plat", cfg.placeLat); prefs.putFloat("plon", cfg.placeLon); prefs.putString("surl", cfg.syncUrl); prefs.putString("skey", cfg.syncKey); prefs.putBool("rsound", cfg.roboSound); prefs.putBool("ambient", cfg.ambient); prefs.putBool("wifion", cfg.wifiOn); prefs.putBool("airpl", cfg.airplane); prefs.putInt("sleep", cfg.sleepMin); prefs.putInt("lsleep", cfg.lightMin); prefs.putInt("dsleep", cfg.deepMin); prefs.putInt("accent", cfg.accent); prefs.putLong("tzoff", cfg.tzOff); prefs.putString("notes", cfg.notes); prefs.putString("place", cfg.place);
   prefs.end();
 }
 
@@ -184,6 +184,7 @@ String placeCity(const String &p) { int c = p.indexOf(','); String q = c > 0 ? p
 bool fetchGeocode() {
   int pi = placeIndex(cfg.place);
   if (pi >= 0) { wx.lat = PLACES[pi].lat; wx.lon = PLACES[pi].lon; wx.city = placeCity(cfg.place); return true; }
+  if (cfg.placeLat != 0 || cfg.placeLon != 0) { wx.lat = cfg.placeLat; wx.lon = cfg.placeLon; wx.city = placeCity(cfg.place); return true; }   // chosen from a search: it is that city, not the first of its name
   String q = placeCity(cfg.place), region = ""; int c = cfg.place.indexOf(','); if (c > 0) { region = cfg.place.substring(c + 1); region.trim(); region.toLowerCase(); }
   String enc; for (size_t i = 0; i < q.length(); i++) { char ch = q[i]; if (isalnum(ch)) enc += ch; else { char b[4]; snprintf(b, 4, "%%%02X", (uint8_t)ch); enc += b; } }
   WiFiClientSecure client; client.setInsecure(); HTTPClient http; http.setTimeout(8000);
@@ -235,6 +236,37 @@ void wxTask(void *) {
   wx.busy = false; xSemaphoreGive(netMutex); vTaskDelete(nullptr);
 }
 void wxInvalidate() { wx.city = ""; wx.ok = false; }
+
+// ---- city search (Settings > Location > Other city): the cities a typed name could be, to choose one from ----
+struct CityHit { String name, region; float lat, lon; };
+struct CityFind { volatile int state = 0; String query; CityHit hit[6]; int n = 0; } cityFind;   // state 1: asked, 2: answered, 3: could not be reached
+void cityTask(void *) {
+  xSemaphoreTake(netMutex, portMAX_DELAY);
+  String enc; for (size_t i = 0; i < cityFind.query.length(); i++) { char ch = cityFind.query[i]; if (isalnum(ch)) enc += ch; else { char b[4]; snprintf(b, 4, "%%%02X", (uint8_t)ch); enc += b; } }
+  int n = 0, code = -1; bool ok = false;
+  {
+    WiFiClientSecure client; client.setInsecure(); HTTPClient http; http.setTimeout(8000);
+    if (http.begin(client, "https://geocoding-api.open-meteo.com/v1/search?count=6&language=en&name=" + enc)) {
+      code = http.GET(); String body = code == 200 ? http.getString() : String(""); http.end();
+      JsonDocument doc;
+      if (code == 200 && !deserializeJson(doc, body)) {
+        ok = true; JsonArray r = doc["results"];
+        for (size_t i = 0; !r.isNull() && i < r.size() && n < 6; i++) {
+          String name = (const char *)(r[i]["name"] | ""), a1 = (const char *)(r[i]["admin1"] | ""), cc = (const char *)(r[i]["country"] | ""); if (!name.length()) continue;
+          cityFind.hit[n++] = {name, !a1.length() || a1 == name ? cc : !cc.length() ? a1 : a1 + ", " + cc, r[i]["latitude"] | 0.0f, r[i]["longitude"] | 0.0f};
+        }
+      }
+    }
+  }
+  Serial.printf("city search: \"%s\" -> %d, %d found\n", cityFind.query.c_str(), code, n);
+  cityFind.n = n; cityFind.state = ok ? 2 : 3; xSemaphoreGive(netMutex); vTaskDelete(nullptr);
+}
+void cityRequest(const String &q) {
+  if (cityFind.state == 1) return;
+  cityFind.query = q; cityFind.n = 0;
+  if (!netConnected()) { cityFind.state = 3; return; }
+  cityFind.state = 1; xTaskCreatePinnedToCore(cityTask, "city", 12288, nullptr, 1, nullptr, 0);
+}
 bool spBusyNow(); // spotify.h
 void wxRequest() {
   if (wx.busy || !netConnected()) return;

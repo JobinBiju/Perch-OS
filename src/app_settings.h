@@ -156,19 +156,64 @@ struct AboutScreen : Screen {
   void tick() override { if (millis() - last > 2000) { last = millis(); dirty = true; } }
 } aboutScreen;
 
-// ---------- Location: typed entry (reached from the saved-places list) ----------
+// ---------- Location: the cities found for the name typed; a tap makes one the place ----------
+struct CityPickScreen : Screen {
+  int scroll = 0, pressed = -1, seen = 0;
+  const char *name() override { return "Cities"; }
+  void enter() override { scroll = 0; pressed = -1; seen = cityFind.state; }
+  int count() { return cityFind.state == 2 ? cityFind.n : 0; }
+  int rowY(int i) { return CONTENT_Y + i * ROW_PITCH - scroll; }
+  void render() override {
+    frame.fillScreen(C.BG); drawStatusBar(); drawTitle("Choose a city");
+    int n = count();
+    if (!n) {
+      const char *m = cityFind.state == 1 ? "Searching..." : cityFind.state == 2 ? "No city of that name" : netConnected() ? "The search could not be reached" : "Wi-Fi is needed to search";
+      text(W / 2, (CONTENT_Y + H) / 2 - (cityFind.state == 1 ? 0 : 10), m, C.TEXT, F16, textdatum_t::middle_center);
+      if (cityFind.state != 1) text(W / 2, (CONTENT_Y + H) / 2 + 12, cityFind.state == 2 ? "Go back and try another spelling" : "Go back and try again", C.DIM, F12, textdatum_t::middle_center);
+      return;
+    }
+    frame.setClipRect(0, CONTENT_Y, W, H - CONTENT_Y);
+    for (int i = 0; i < n; i++) {
+      int y = rowY(i); if (y > H || y + ROW_H < CONTENT_Y) continue;
+      card(MARGIN, y, ROW_W, ROW_H, pressed == i ? C.CARD2 : C.CARD, 10); int cy = y + ROW_H / 2;
+      String nm = cityFind.hit[i].name, rg = cityFind.hit[i].region;
+      frame.setFont(F16); while (nm.length() > 1 && frame.textWidth(nm) > ROW_W / 2 - 16) nm.remove(nm.length() - 1);
+      int nw = frame.textWidth(nm); frame.setFont(F12); while (rg.length() > 1 && frame.textWidth(rg) > ROW_W - 24 - nw - 12) rg.remove(rg.length() - 1);
+      text(MARGIN + 12, cy, nm.c_str(), C.TEXT, F16, textdatum_t::middle_left); text(W - MARGIN - 12, cy, rg.c_str(), C.DIM, F12, textdatum_t::middle_right);
+    }
+    frame.clearClipRect();
+  }
+  void tick() override { if (seen != cityFind.state) { seen = cityFind.state; dirty = true; } }   // the answer arrived
+  int rowAt(int x, int y) { if (y < CONTENT_Y) return -1; for (int i = 0; i < count(); i++) if (hit(x, y, MARGIN, rowY(i), ROW_W, ROW_H)) return i; return -1; }
+  void onDown(int x, int y) override { pressed = rowAt(x, y); if (pressed >= 0) dirty = true; }
+  void onMove(int x, int y, int dx, int dy) override { pressed = -1; int maxScroll = max(0, CONTENT_Y + count() * ROW_PITCH - 4 + MARGIN - H); scroll = constrain(scroll - dy, 0, maxScroll); dirty = true; }
+  void onUp(int x, int y) override { if (pressed >= 0) { pressed = -1; dirty = true; } }
+  void onTap(int x, int y) override {
+    int i = rowAt(x, y); pressed = -1; dirty = true; if (i < 0) return;
+    const CityHit &c = cityFind.hit[i]; int comma = c.region.indexOf(',');
+    String region = comma > 0 ? c.region.substring(0, comma) : c.region;   // "City, State": the country is left to the list
+    cfg.place = region.length() ? c.name + ", " + region : c.name; cfg.placeLat = c.lat; cfg.placeLon = c.lon;
+    cfgSave(); wxInvalidate(); wxRequest(); popScreens(3);   // past the entry and the places, to Settings
+  }
+} cityPickScreen;
+
+// ---------- Location: typed entry (reached from the saved-places list). The name is searched, not taken as typed ----------
 struct LocationEditScreen : Screen {
-  String val;
+  String val; bool back = false;   // back: returning from the list of cities, what was typed stays
   const char *name() override { return "Location"; }
   void enter() override {
-    val = placeIndex(cfg.place) >= 0 ? String("") : cfg.place;
-    kb.open(&val, false, [this]() { val.trim(); cfg.place = val; cfgSave(); wxInvalidate(); wxRequest(); kb.close(); popScreens(2); }, [this]() { dirty = true; });
+    if (!back) val = ""; back = false;
+    kb.open(&val, false, [this]() {
+      val.trim(); kb.close();
+      if (!val.length()) { cfg.place = ""; cfg.placeLat = cfg.placeLon = 0; cfgSave(); wxInvalidate(); wxRequest(); popScreens(2); return; }
+      back = true; cityRequest(val); pushScreen(&cityPickScreen);
+    }, [this]() { dirty = true; });
   }
   void leave() override { kb.close(); }
   void render() override {
     frame.fillScreen(C.BG); drawStatusBar(); drawTitle("Other city");
-    text(MARGIN, 59, "City, Region \xC2\xB7 blank = use IP", C.DIM, F12, textdatum_t::middle_left);
-    drawField(MARGIN, 70, ROW_W, 36, val, false, "City, Region", 36); icon(MARGIN + 20, 88, IC_MAP_PIN, IC16, C.DIM);
+    text(MARGIN, 59, "Search a city \xC2\xB7 blank = use IP", C.DIM, F12, textdatum_t::middle_left);
+    drawField(MARGIN, 70, ROW_W, 36, val, false, "City name", 36); icon(MARGIN + 20, 88, IC_MAP_PIN, IC16, C.DIM);
     kb.draw();
   }
   void tick() override { static uint32_t last = 0; if (kb.tick()) dirty = true; if (millis() - last > 500) { last = millis(); dirty = true; } }
@@ -195,7 +240,7 @@ struct LocationScreen : Screen {
       else if (i <= NPLACES) text(MARGIN + 12, cy, PLACES[i - 1].name, col, F16, textdatum_t::middle_left);
       else {
         text(MARGIN + 12, cy, "Other city", col, F16, textdatum_t::middle_left);
-        String v = on ? cfg.place : "type a name"; frame.setFont(F12); while (v.length() > 1 && frame.textWidth(v) > W - 150) v.remove(v.length() - 1);
+        String v = on ? cfg.place : "search by name"; frame.setFont(F12); while (v.length() > 1 && frame.textWidth(v) > W - 150) v.remove(v.length() - 1);
         text(CHEV_X - 18, cy, v.c_str(), C.DIM, F12, textdatum_t::middle_right); chevron(CHEV_X, cy, C.DIM);
       }
       if (on && i < NROWS - 1) icon(CHEV_X, cy, IC_CHECK, IC16, C.ACCENT);
@@ -209,10 +254,10 @@ struct LocationScreen : Screen {
   void onTap(int x, int y) override {
     int i = rowAt(x, y); pressed = -1; dirty = true;
     if (i < 0) return;
-    if (i == NROWS - 1) { pushScreen(&locationEditScreen); return; }
+    if (i == NROWS - 1) { locationEditScreen.back = false; pushScreen(&locationEditScreen); return; }
     String p = i == 0 ? String("") : String(PLACES[i - 1].name);
     if (p == cfg.place) return;
-    cfg.place = p; cfgSave(); wxInvalidate(); wxRequest();
+    cfg.place = p; cfg.placeLat = cfg.placeLon = 0; cfgSave(); wxInvalidate(); wxRequest();
   }
 } locationScreen;
 
